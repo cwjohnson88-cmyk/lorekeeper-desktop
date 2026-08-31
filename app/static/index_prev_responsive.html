@@ -1,0 +1,1009 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lorekeeper</title>
+<style>
+  :root{
+    --bg:#14121a; --panel:#1d1a26; --panel2:#26222f; --line:#332e40;
+    --ink:#ece7f5; --dim:#a79fb8; --accent:#9d7bff; --user:#6b4bd6; --bot:#26222f;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font-family:"Segoe UI",system-ui,sans-serif;font-size:15px}
+  #app{display:flex;height:100vh}
+  /* sidebar */
+  #side{width:250px;background:var(--panel);border-right:1px solid var(--line);
+    display:flex;flex-direction:column;flex-shrink:0}
+  #side h1{font-size:18px;margin:16px 16px 4px;color:var(--accent)}
+  #side .sub{font-size:11px;color:var(--dim);margin:0 16px 12px}
+  #newconv{margin:0 12px 8px;padding:9px;border:none;border-radius:8px;
+    background:var(--accent);color:#fff;cursor:pointer;font-weight:600}
+  #convs{flex:1;overflow:auto;padding:0 8px}
+  .conv{padding:9px 10px;border-radius:8px;cursor:pointer;color:var(--dim);
+    font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;gap:6px}
+  .conv:hover{background:var(--panel2);color:var(--ink)}
+  .conv.active{background:var(--panel2);color:var(--ink)}
+  .conv .x{margin-left:auto;opacity:0;color:var(--dim)}
+  .conv:hover .x{opacity:.7}
+  #sidefoot{border-top:1px solid var(--line);padding:8px;display:flex;gap:6px}
+  #sidefoot button{flex:1;padding:8px;border:1px solid var(--line);border-radius:8px;
+    background:var(--panel2);color:var(--dim);cursor:pointer;font-size:12px}
+  #sidefoot button:hover{color:var(--ink)}
+  /* main */
+  #main{flex:1;display:flex;flex-direction:column;min-width:0}
+  #top{padding:10px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);
+    display:flex;align-items:center}
+  #modelSel{margin-left:8px;background:var(--panel2);color:var(--ink);border:1px solid var(--line);
+    border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}
+  #clearChat{margin-left:auto;background:var(--panel2);color:var(--dim);border:1px solid var(--line);
+    border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
+  #clearChat:hover{color:#ff8a8a;border-color:#ff8a8a}
+  #msgs{flex:1;overflow:auto;padding:20px;display:flex;flex-direction:column;gap:12px}
+  #msgs .empty{color:var(--dim);text-align:center;margin:auto;font-size:14px;max-width:340px;line-height:1.6}
+  .row{display:flex}
+  .row.user{justify-content:flex-end}
+  .bubble{max-width:70%;padding:11px 14px;border-radius:14px;white-space:pre-wrap;
+    line-height:1.5;position:relative}
+  .user .bubble{background:var(--user);color:#fff;border-bottom-right-radius:4px}
+  .bot .bubble{background:var(--bot);border:1px solid var(--line);border-bottom-left-radius:4px}
+  .bubble .menu{position:absolute;top:4px;right:6px;opacity:0;cursor:pointer;
+    font-size:16px;color:var(--dim);user-select:none}
+  .bubble:hover .menu{opacity:.6}
+  .pop{position:absolute;top:24px;right:6px;background:var(--panel2);border:1px solid var(--line);
+    border-radius:8px;overflow:hidden;z-index:5}
+  .pop div{padding:8px 16px;cursor:pointer;font-size:13px}
+  .pop div:hover{background:var(--accent);color:#fff}
+  #composer{padding:14px;border-top:1px solid var(--line);display:flex;gap:10px}
+  #inp{flex:1;padding:12px;border-radius:10px;border:1px solid var(--line);
+    background:var(--panel);color:var(--ink);font-size:15px;resize:none;font-family:inherit}
+  #send{padding:0 20px;border:none;border-radius:10px;background:var(--accent);
+    color:#fff;cursor:pointer;font-weight:600}
+  #send:disabled{opacity:.5;cursor:default}
+  .thinking{color:var(--dim);font-style:italic}
+  /* overlay / modals */
+  .overlay{position:fixed;inset:0;background:rgba(10,8,14,.86);display:flex;
+    align-items:center;justify-content:center;z-index:20}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:26px;width:440px;max-width:92vw;max-height:92vh;overflow:auto}
+  #loreFiles,#audioFile{width:100%;font-size:13px;color:var(--dim);margin-bottom:6px;cursor:pointer}
+  #loreFiles::file-selector-button,#audioFile::file-selector-button{background:var(--accent);color:#fff;
+    border:none;border-radius:8px;padding:8px 14px;margin-right:10px;cursor:pointer;font-weight:600}
+  #fileStatus,#transStatus{font-size:12px;color:var(--accent);min-height:16px;margin-bottom:2px}
+  .orsep{text-align:center;color:var(--dim);font-size:11px;margin:8px 0}
+  .card h2{margin:0 0 6px;color:var(--accent)}
+  .card p{color:var(--dim);font-size:13px;margin:0 0 16px}
+  .card input,.card textarea{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);
+    background:var(--panel2);color:var(--ink);font-family:inherit;font-size:14px;margin-bottom:10px}
+  .card textarea{min-height:90px;resize:vertical}
+  .card label{font-size:12px;color:var(--dim);display:block;margin:4px 0}
+  .card .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
+  .card button{padding:9px 18px;border:none;border-radius:8px;cursor:pointer;font-weight:600}
+  .primary{background:var(--accent);color:#fff}
+  .ghost{background:var(--panel2);color:var(--dim);border:1px solid var(--line)!important}
+  .err{color:#ff8a8a;font-size:13px;min-height:18px}
+  /* hamburger + drawer backdrop (mobile only; hidden on desktop) */
+  #hamburger{display:none;background:none;border:none;color:var(--ink);font-size:22px;line-height:1;
+    cursor:pointer;padding:2px 8px 2px 0;margin-right:2px}
+  #drawerBack{display:none}
+  /* ---------- PHONE LAYOUT ---------- */
+  @media (max-width:700px){
+    #hamburger{display:inline-block}
+    /* sidebar becomes a slide-in drawer */
+    #side{position:fixed;top:0;left:0;bottom:0;width:85%;max-width:340px;transform:translateX(-100%);
+      transition:transform .22s ease;z-index:40;box-shadow:4px 0 26px rgba(0,0,0,.6)}
+    #side.open{transform:translateX(0)}
+    #drawerBack{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:39}
+    #drawerBack.show{display:block}
+    #main{width:100%}
+    /* chat comfy + full width */
+    #top{padding:10px 12px}
+    #chatWith{padding:8px 14px;font-size:13px}
+    #msgs{padding:14px;gap:10px}
+    .bubble{max-width:88%;padding:12px 14px}
+    /* modes as a clean segmented row */
+    #modebar{padding:8px 10px 0;flex-wrap:wrap;gap:6px}
+    .modebtn{flex:1;min-width:80px;min-height:40px;font-size:13px}
+    #saveArchive{margin-left:0;width:100%;margin-top:6px;min-height:38px}
+    /* composer: big, thumb-friendly */
+    #composer{padding:10px;gap:8px}
+    #inp{font-size:16px;padding:13px}         /* 16px stops mobile auto-zoom */
+    #send{padding:0 18px;min-width:64px}
+    /* drawer contents: bigger tap targets */
+    #side h1{font-size:22px;margin:18px 16px 2px}
+    #worldBox{padding:2px 14px 12px}
+    #worldSel{padding:11px 8px;font-size:15px}
+    .mini{padding:9px 11px;font-size:15px}
+    .chip{padding:9px 13px;font-size:13.5px}
+    #newconv{padding:13px;font-size:15px}
+    .conv{padding:13px 10px;font-size:14.5px}
+    #sidefoot{padding:10px}
+    #sidefoot button{padding:11px 6px;font-size:12.5px}
+    /* modals fill the phone + scroll */
+    .card{width:94vw!important;max-width:94vw;max-height:90vh;padding:18px 16px}
+    .card button{min-height:42px;padding:0 16px}
+    .card input,.card textarea,#worldSel{font-size:16px}
+    .trow{font-size:10px}
+    .trow .tl,.trow .th{width:66px}
+    .genderpick button{padding:11px 10px}
+  }
+  /* world + character pickers */
+  #worldBox{padding:2px 12px 10px;border-bottom:1px solid var(--line);margin-bottom:8px}
+  .pk{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:10px 0 5px}
+  .pkrow{display:flex;gap:5px;align-items:center}
+  #worldSel{flex:1;background:var(--panel2);color:var(--ink);border:1px solid var(--line);
+    border-radius:7px;padding:6px 8px;font-size:13px;cursor:pointer;min-width:0}
+  .mini{background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:7px;
+    padding:6px 9px;cursor:pointer;font-size:13px;line-height:1;flex-shrink:0}
+  .mini:hover{color:var(--ink)}
+  .chips{display:flex;flex-wrap:wrap;gap:5px}
+  .chip{display:flex;align-items:center;gap:5px;background:var(--panel2);border:1px solid var(--line);
+    color:var(--dim);border-radius:14px;padding:5px 10px;font-size:12px;cursor:pointer;max-width:100%}
+  .chip:hover{color:var(--ink)}
+  .chip span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:120px}
+  .chip.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .chip .cx{opacity:0;font-size:11px;cursor:pointer}
+  .chip:hover .cx{opacity:.7}
+  .chip .cx:hover{opacity:1;color:#ff8a8a}
+  .chip .mem{opacity:0;font-size:12px;cursor:pointer}
+  .chip:hover .mem{opacity:.8}
+  .chip .mem:hover{opacity:1}
+  .chip.add{border-style:dashed;color:var(--accent)}
+  .chip.costar{border-color:var(--accent);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+  .chip .co{opacity:.45;font-size:11px}
+  .chip:hover .co{opacity:.9}
+  .chip.costar .co{opacity:1}
+  .bubble .speaker{font-size:11px;font-weight:700;color:var(--accent);margin-bottom:3px}
+  /* character creation */
+  .genderpick{display:flex;gap:4px}
+  .genderpick button{background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:8px;
+    padding:9px 10px;cursor:pointer;font-size:13px}
+  .genderpick button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  #traitList{max-height:240px;overflow:auto;padding:2px 2px 2px 0}
+  .trow{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:11px;color:var(--dim)}
+  .trow .tl{width:92px;text-align:right;flex-shrink:0}
+  .trow .th{width:92px;flex-shrink:0}
+  .trow input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer}
+  .tprev{font-size:12.5px;color:var(--ink);background:var(--panel2);border:1px solid var(--line);
+    border-radius:8px;padding:9px 11px;margin:8px 0 4px;line-height:1.5;font-style:italic}
+  #chatWith{padding:7px 18px;font-size:12.5px;color:var(--accent);border-bottom:1px solid var(--line);
+    background:var(--panel);font-weight:600}
+  /* mode picker + save */
+  #modebar{display:flex;gap:6px;padding:8px 14px 0;align-items:center}
+  .modebtn{background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:16px;
+    padding:5px 12px;font-size:12px;cursor:pointer}
+  .modebtn:hover{color:var(--ink)}
+  .modebtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  #saveArchive{margin-left:auto;background:var(--panel2);color:var(--dim);border:1px solid var(--line);
+    border-radius:8px;padding:5px 12px;font-size:12px;cursor:pointer}
+  #saveArchive:hover{color:var(--accent);border-color:var(--accent)}
+  #archiveList .arow{display:flex;gap:8px;align-items:center;font-size:13px;padding:4px 0}
+  #archiveList .arow .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #archiveList .arow .grow{margin-left:auto;display:flex;gap:8px}
+  #archiveList .arow a{color:var(--accent);cursor:pointer}
+  #archiveList .arow a.del{color:var(--dim)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="side">
+    <h1>Lorekeeper</h1>
+    <div class="sub">private · offline · encrypted</div>
+    <div id="worldBox">
+      <div class="pk">World</div>
+      <div class="pkrow">
+        <select id="worldSel" title="Switch world"></select>
+        <button class="mini" id="worldNew" title="New world">＋</button>
+        <button class="mini" id="worldRename" title="Rename this world">✎</button>
+        <button class="mini" id="worldDelete" title="Delete this world">✕</button>
+      </div>
+      <div class="pk">Character</div>
+      <div id="charChips" class="chips"></div>
+    </div>
+    <button id="newconv">+ New conversation</button>
+    <div id="convs"></div>
+    <div id="sidefoot">
+      <button id="btnPersona">Character</button>
+      <button id="btnMemory">Memory</button>
+      <button id="btnStories">Lore</button>
+      <button id="btnPhone">Phone</button>
+    </div>
+  </div>
+  <div id="main">
+    <div id="top">
+      <button id="hamburger" title="Menu" aria-label="Menu">☰</button>
+      <span id="status">…</span>
+      <button id="clearChat" title="Delete this whole conversation and start fresh">🗑 Delete chat</button>
+      <select id="modelSel" title="Switch model"></select>
+    </div>
+    <div id="chatWith"></div>
+    <div id="msgs"></div>
+    <div id="modebar">
+      <button class="modebtn active" data-mode="chat">💬 Chat</button>
+      <button class="modebtn" data-mode="story">📖 Story</button>
+      <button class="modebtn" data-mode="cyoa">🎲 Adventure</button>
+      <button id="saveArchive" class="hidden" title="Save this story/adventure to your archive">💾 Save to archive</button>
+    </div>
+    <div id="composer">
+      <textarea id="inp" rows="1" placeholder="Speak to your world…"></textarea>
+      <button id="send">Send</button>
+    </div>
+  </div>
+  <div id="drawerBack"></div>
+</div>
+
+<!-- unlock / create -->
+<div class="overlay" id="lock">
+  <div class="card">
+    <h2 id="lockTitle">Starting…</h2>
+    <p id="lockSub">Getting the local server ready…</p>
+    <div id="lockForm" class="hidden">
+      <input type="password" id="pass" placeholder="Passphrase">
+      <input type="password" id="pass2" placeholder="Confirm passphrase" class="hidden">
+      <div class="err" id="lockErr"></div>
+      <div class="btns"><button class="primary" id="unlockBtn">Continue</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- persona modal -->
+<div class="overlay hidden" id="personaModal">
+  <div class="card" style="width:580px">
+    <h2>Character card</h2>
+    <p>Who <b>this character</b> is and their hard rules — fed into every reply. Each character
+       in a world has their own personality <i>and</i> their own memory.</p>
+    <div style="display:flex;gap:12px;align-items:flex-end">
+      <div style="flex:1"><label>Name</label><input id="pName" style="margin-bottom:0"></div>
+      <div><label>Gender</label>
+        <div id="pGender" class="genderpick" style="margin-bottom:0">
+          <button type="button" data-g="female">♀ Female</button>
+          <button type="button" data-g="male">♂ Male</button>
+          <button type="button" data-g="">Other</button>
+        </div>
+      </div>
+    </div>
+    <label style="margin-top:12px">World (renames it)</label><input id="pWorld">
+    <label>Personality — drag to re-tune</label>
+    <div id="pTraitList" style="max-height:200px;overflow:auto;padding-right:2px"></div>
+    <div class="tprev" id="pTraitPreview"></div>
+    <div style="display:flex;justify-content:flex-end;margin:-2px 0 8px">
+      <button class="ghost" id="pRebuild" style="padding:6px 12px" title="Rewrite the Persona below from the chart above (name, gender, personality + your default base)">↻ Rebuild persona from chart</button>
+    </div>
+    <label>Persona</label><textarea id="pPersona"></textarea>
+    <label>World rules &amp; behavior</label><textarea id="pRules"></textarea>
+    <p style="font-size:12px;margin:8px 0 4px">Every <b>new</b> character starts from your default
+       persona + world rules, then you fine-tune. Use ★ to make the current Persona &amp; rules that default.</p>
+    <div class="btns">
+      <button class="ghost" id="setDefault" style="margin-right:auto" title="Make this Persona + World rules the starting template for every NEW character">★ Set as default</button>
+      <button class="ghost" id="loadDefault" title="Fill these fields with the current default template">↺ Load default</button>
+      <button class="ghost" onclick="closeModal('personaModal')">Cancel</button>
+      <button class="primary" id="savePersona">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- create character -->
+<div class="overlay hidden" id="createModal">
+  <div class="card" style="width:580px">
+    <h2>Create a character</h2>
+    <p>Pick a world, name them, choose a gender, and tune their personality on the chart. Everything's
+       editable later from their Character card.</p>
+    <label>World to add them to</label><select id="cWorld"></select>
+    <div style="display:flex;gap:12px;align-items:flex-end">
+      <div style="flex:1"><label>Name</label><input id="cName" placeholder="e.g. Nadine" style="margin-bottom:0"></div>
+      <div><label>Gender</label>
+        <div id="cGender" class="genderpick" style="margin-bottom:0">
+          <button type="button" data-g="female">♀ Female</button>
+          <button type="button" data-g="male">♂ Male</button>
+          <button type="button" data-g="">Other</button>
+        </div>
+      </div>
+    </div>
+    <label style="margin-top:12px">Personality — drag each toward one side</label>
+    <div id="traitList"></div>
+    <div class="tprev" id="traitPreview"></div>
+    <label>Extra background (optional)</label>
+    <textarea id="cPersona" placeholder="Anything else — their past, role, quirks, how they speak…" style="min-height:56px"></textarea>
+    <label>Rules &amp; behavior (your editable default)</label>
+    <textarea id="cRules" style="min-height:70px"></textarea>
+    <div class="err" id="cErr"></div>
+    <div class="btns">
+      <button class="ghost" onclick="closeModal('createModal')">Cancel</button>
+      <button class="primary" id="cCreate">Create character</button>
+    </div>
+  </div>
+</div>
+
+<!-- character memory modal -->
+<div class="overlay hidden" id="memoryModal">
+  <div class="card">
+    <h2 id="memTitle">Memory</h2>
+    <p>What <b id="memWho">this character</b> remembers about you and your shared history. It builds
+       up automatically from <b>every</b> chat, story, and adventure you have with them — so they carry
+       what they learn from one conversation into the next. Edit or clear it freely.</p>
+    <textarea id="memText" style="min-height:220px" placeholder="(nothing remembered yet — it fills in as you talk)"></textarea>
+    <div class="btns">
+      <button class="ghost" id="memClear" style="margin-right:auto">Clear all</button>
+      <button class="ghost" onclick="closeModal('memoryModal')">Cancel</button>
+      <button class="primary" id="memSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- stories modal -->
+<div class="overlay hidden" id="storyModal">
+  <div class="card">
+    <h2 id="loreTitle">Lore</h2>
+    <p>Everything you add here becomes lore for <b id="loreWorld">this world</b> — every character
+       who lives in it draws on it. Transcribe a book, drop in files, or paste text.</p>
+    <div id="storyList" style="max-height:120px;overflow:auto;margin-bottom:10px"></div>
+    <div class="orsep">— compressed lore digest —</div>
+    <p style="font-size:12px;margin:0 0 6px">A compact essence of <b>all</b> this world's books that
+       every character always carries — history, people, places, and speech style — so they stay
+       immersed and genuine <i>without</i> the whole library bogging down each reply. Build it after
+       adding books; you can keep chatting while it runs.</p>
+    <button class="primary" id="digestBuild" style="width:100%;margin-bottom:6px">Compress this world's lore → digest</button>
+    <div id="digestStatus" style="font-size:12px;color:var(--accent);min-height:16px;margin-bottom:4px"></div>
+    <textarea id="digestText" style="min-height:80px" placeholder="(no digest yet — click Compress above)"></textarea>
+    <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+      <button class="ghost" id="digestSave" style="padding:6px 14px">Save edits</button>
+    </div>
+    <div class="orsep">— saved stories &amp; adventures (archive) —</div>
+    <p style="font-size:12px;margin:0 0 6px">Finished runs you saved with 💾. Add one back into this
+       world's lore to start a new story that builds on it.</p>
+    <div id="archiveList" style="max-height:120px;overflow:auto;margin-bottom:10px"></div>
+    <div class="orsep">— transcribe audio or YouTube into lore —</div>
+    <input id="ytUrl" placeholder="Paste a YouTube link…">
+    <button class="primary" id="ytBtn" style="width:100%;margin-bottom:8px">Transcribe YouTube → lore</button>
+    <label>…or an audio file (audiobook / mp3 / m4a / wav)</label>
+    <input type="file" id="audioFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac">
+    <div id="transStatus"></div>
+    <div class="orsep">— or add text —</div>
+    <label>Add text files (.txt, .md — pick one or many)</label>
+    <input type="file" id="loreFiles" multiple accept=".txt,.md,.markdown,.text,text/plain">
+    <div id="fileStatus"></div>
+    <div class="orsep">— or paste text manually —</div>
+    <label>Title</label><input id="sTitle" placeholder="e.g. The Northern Saga">
+    <label>Text (paste your story)</label><textarea id="sText" style="min-height:100px"></textarea>
+    <div class="err" id="storyErr"></div>
+    <div class="btns">
+      <button class="ghost" onclick="closeModal('storyModal')">Close</button>
+      <button class="primary" id="addStory">Add lore</button>
+    </div>
+  </div>
+</div>
+
+<!-- connect phone modal -->
+<div class="overlay hidden" id="phoneModal">
+  <div class="card">
+    <h2>Connect your phone</h2>
+    <p>On your phone's Lorekeeper app → <b>Settings → Desktop mode</b>, enter these:</p>
+    <label>Computer IP address</label><input id="phIp" readonly>
+    <label>Port</label><input id="phPort" readonly>
+    <label>Pairing code</label><input id="phToken" readonly>
+    <p style="font-size:12px">Both devices must be on the <b>same Wi-Fi</b>. Keep this app
+    running and unlocked — your phone sends messages here and the big model replies.</p>
+    <div class="btns"><button class="primary" onclick="closeModal('phoneModal')">Done</button></div>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+let convId = null, busy = false, chatMode = 'chat';
+
+// --- mobile drawer (the sidebar slides in on phones) ---
+function openDrawer(){ $('#side').classList.add('open'); $('#drawerBack').classList.add('show'); }
+function closeDrawer(){ $('#side').classList.remove('open'); $('#drawerBack').classList.remove('show'); }
+$('#hamburger').onclick=()=>{ $('#side').classList.contains('open')?closeDrawer():openDrawer(); };
+$('#drawerBack').onclick=closeDrawer;
+
+// --- mode picker (Chat / Story / Adventure) ---
+document.querySelectorAll('.modebtn').forEach(b=>{
+  b.onclick=()=>{
+    chatMode=b.dataset.mode;
+    document.querySelectorAll('.modebtn').forEach(x=>x.classList.toggle('active', x===b));
+    // Save-to-archive only makes sense for story/adventure runs.
+    $('#saveArchive').classList.toggle('hidden', chatMode==='chat');
+    updateComposerHint();
+  };
+});
+
+// When this page is opened on the phone (mirror mode) it loads with ?token=… ; every
+// request then carries that pairing token so the desktop lets it through. On the desktop
+// itself (localhost) there's no token and none is needed.
+const LK_TOKEN = new URLSearchParams(location.search).get('token') || '';
+function lkHeaders(extra){ const h = Object.assign({}, extra||{}); if(LK_TOKEN) h['X-LK-Token']=LK_TOKEN; return h; }
+async function api(path, body){
+  const opt = { method: body?'POST':'GET', headers: lkHeaders(body?{'Content-Type':'application/json'}:null) };
+  if(body) opt.body = JSON.stringify(body);
+  const r = await fetch(path, opt);
+  return r.json();
+}
+
+// --- unlock + boot ---
+let firstRun = true, unlocked = false, unlocking = false;
+$('#unlockBtn').onclick = doUnlock;
+$('#pass').addEventListener('keydown', e => { if(e.key==='Enter') doUnlock(); });
+$('#pass2').addEventListener('keydown', e => { if(e.key==='Enter') doUnlock(); });
+
+async function initLock(){
+  // Poll until the local server answers, THEN show the right screen: "Create"
+  // (set a brand-new passphrase) on first run, or "Unlock" if a vault exists.
+  for(let i=0;i<120;i++){
+    try{
+      const s = await api('/api/state');
+      if(s.unlocked){ unlocked = true; $('#lock').classList.add('hidden'); pollState(); return; }
+      firstRun = !!s.first_run;
+      if(firstRun){
+        $('#lockTitle').textContent='Create your vault';
+        $('#lockSub').textContent='Set a NEW passphrase now to encrypt your world. You are choosing it here — there is no recovery, so don’t forget it.';
+        $('#pass').placeholder='New passphrase';
+        $('#pass2').classList.remove('hidden');
+        $('#unlockBtn').textContent='Create vault';
+      } else {
+        $('#lockTitle').textContent='Unlock your vault';
+        $('#lockSub').textContent='Enter your passphrase to decrypt your world.';
+        $('#pass2').classList.add('hidden');
+        $('#unlockBtn').textContent='Unlock';
+      }
+      $('#lockForm').classList.remove('hidden');
+      $('#pass').focus();
+      return;
+    }catch(e){ await new Promise(r=>setTimeout(r,500)); }
+  }
+  $('#lockSub').textContent='Could not reach the local server — is the console window still open?';
+}
+initLock();
+
+async function doUnlock(){
+  if(unlocking || unlocked) return;                 // no double-submit / re-lock
+  $('#lockErr').textContent='';
+  const p = $('#pass').value;
+  if(!p){ $('#lockErr').textContent='Enter a passphrase.'; return; }
+  if(firstRun && p !== $('#pass2').value){ $('#lockErr').textContent='The two passphrases don’t match.'; return; }
+  unlocking = true; $('#unlockBtn').disabled = true;
+  try{
+    const r = await api('/api/unlock', {passphrase:p});
+    if(!r.ok){ $('#lockErr').textContent = r.error || 'Failed'; return; }
+    unlocked = true;
+    $('#pass').value=''; $('#pass2').value='';
+    $('#lock').classList.add('hidden');
+    pollState();
+  }catch(e){ $('#lockErr').textContent='Could not reach the local server.'; }
+  finally{ unlocking = false; $('#unlockBtn').disabled = false; }
+}
+
+async function pollState(){
+  let s;
+  try{ s = await api('/api/state'); }
+  catch(e){ setTimeout(pollState, 1500); return; }
+  if(s.status==='ready'){
+    $('#status').textContent = '🟢 ready';
+    $('#send').disabled = false;                    // enable FIRST — never lock the user out
+    loadModels().catch(()=>{});
+    applyWorldState(s);
+    renderConvs(s.conversations||[]);
+    try{
+      if(!convId){
+        if((s.conversations||[]).length) openConv(s.conversations[0].id);
+        else await newConv();
+      }
+    }catch(e){ /* conversation setup failed; user can still type + retry */ }
+  } else if(s.status==='error'){
+    $('#status').textContent = '⚠ ' + (s.error||'error');
+    $('#send').disabled = true;
+  } else {
+    $('#status').textContent = (s.status==='warming')
+      ? '⏳ warming up… (getting your first reply ready to be quick)'
+      : '⏳ loading model… (first load can take a minute)';
+    $('#send').disabled = true;
+    setTimeout(pollState, 1500);
+  }
+}
+
+// --- model picker ---
+async function loadModels(){
+  const r = await api('/api/models');
+  const sel = $('#modelSel'); sel.innerHTML='';
+  r.models.forEach(m=>{ const o=document.createElement('option'); o.value=m;
+    o.textContent = m.replace(/\.gguf$/i,'').replace(/\.(i1-)?Q4_K_M$/i,'');
+    if(m===r.current) o.selected=true; sel.appendChild(o); });
+}
+$('#modelSel').onchange=async e=>{
+  $('#send').disabled=true;
+  $('#status').textContent='⏳ switching model…';
+  await api('/api/model/select',{model:e.target.value});
+  pollState();
+};
+
+// --- worlds & characters (the filing system) ---
+let worldState = {worlds:[], active_world:0, characters:[], active_char:0};
+
+function applyWorldState(s){
+  if(!s || !s.worlds) return;
+  worldState = {worlds:s.worlds, active_world:s.active_world,
+                characters:s.characters, active_char:s.active_char, costar:s.costar||0};
+  renderWorldSel(); renderCharChips(); updateComposerHint(); updateChatWith();
+}
+function whoNames(){
+  const prim=(worldState.characters.find(c=>c.id===worldState.active_char)||{}).name||'';
+  const co=worldState.costar?(worldState.characters.find(c=>c.id===worldState.costar)||{}).name:'';
+  return {prim, co};
+}
+// Banner above the chat: exactly who you're talking to right now.
+function updateChatWith(){
+  const {prim,co}=whoNames();
+  $('#chatWith').textContent = co ? ('🗣  Talking to '+prim+' & '+co+'  ·  write to both, or start with a name for just one')
+                                  : ('🗣  Talking to '+prim);
+}
+// Reflect who's in the conversation (and the mode) in the input placeholder.
+function updateComposerHint(){
+  const {prim,co}=whoNames();
+  if(co){ $('#inp').placeholder='Speak to '+prim+' & '+co+' — or name one…'; return; }
+  $('#inp').placeholder = chatMode==='story'?'Tell the story…':chatMode==='cyoa'?'What do you do?…':'Speak to '+(prim||'your world')+'…';
+}
+function renderWorldSel(){
+  const sel=$('#worldSel'); sel.innerHTML='';
+  worldState.worlds.forEach(w=>{ const o=document.createElement('option'); o.value=w.id;
+    o.textContent = w.name + (w.stories?`  ·  ${w.stories} lore`:'');
+    if(w.id===worldState.active_world) o.selected=true; sel.appendChild(o); });
+}
+function renderCharChips(){
+  const box=$('#charChips'); box.innerHTML='';
+  worldState.characters.forEach(c=>{
+    const selected = (c.id===worldState.active_char || c.id===worldState.costar);
+    const chip=document.createElement('div');
+    chip.className='chip'+(selected?' active':'');
+    chip.innerHTML=`<span class="nm" title="Click to add/remove from the chat">${esc(c.name)}</span>`+
+      `<span class="mem" title="Open ${esc(c.name)}'s memory">🧠</span>`+
+      `<span class="cx" title="Delete ${esc(c.name)} for good">✕</span>`;
+    chip.querySelector('.nm').onclick=()=>toggleCharSel(c.id);          // add/drop from the chat
+    chip.querySelector('.mem').onclick=e=>{ e.stopPropagation(); openMemory(c.id); };  // that character's memory
+    chip.querySelector('.cx').onclick=e=>{ e.stopPropagation(); deleteCharacter(c.id, c.name); };
+    box.appendChild(chip);
+  });
+  const add=document.createElement('div'); add.className='chip add';
+  add.innerHTML='<span>＋ character</span>'; add.onclick=openCreate; box.appendChild(add);
+}
+
+// --- personality chart (shared by Create + Character card) ---
+const TRAITS=[
+  {k:'warmth',lo:'Cold',hi:'Warm'},{k:'confidence',lo:'Timid',hi:'Bold'},
+  {k:'humor',lo:'Serious',hi:'Playful'},{k:'temper',lo:'Even-tempered',hi:'Hot-headed'},
+  {k:'kindness',lo:'Harsh',hi:'Kind'},{k:'honesty',lo:'Cunning',hi:'Honest'},
+  {k:'wit',lo:'Plain-spoken',hi:'Sharp-witted'},{k:'openness',lo:'Guarded',hi:'Open'},
+  {k:'dominance',lo:'Submissive',hi:'Dominant'},{k:'energy',lo:'Laid-back',hi:'Energetic'},
+  {k:'manners',lo:'Rough',hi:'Refined'},{k:'flirtiness',lo:'Reserved',hi:'Flirtatious'},
+];
+let baseDefaultPersona='';
+function joinList(a){ return a.length<=1?a.join(''):a.slice(0,-1).join(', ')+' and '+a[a.length-1]; }
+function buildSliders(listEl, values, onInput){
+  listEl.innerHTML='';
+  TRAITS.forEach(t=>{
+    const val=(values && values[t.k]!=null)?values[t.k]:50;
+    const row=document.createElement('div'); row.className='trow';
+    row.innerHTML=`<span class="tl">${t.lo}</span><input type="range" min="0" max="100" value="${val}" data-k="${t.k}"><span class="th">${t.hi}</span>`;
+    row.querySelector('input').oninput=onInput; listEl.appendChild(row);
+  });
+}
+function readSliders(listEl){ const v={}; listEl.querySelectorAll('input').forEach(i=>v[i.dataset.k]=parseInt(i.value,10)); return v; }
+function personaBits(listEl){ const v=readSliders(listEl); const out=[];
+  TRAITS.forEach(t=>{ const d=(v[t.k]||50)-50; if(Math.abs(d)<8) return;
+    const adj=d>0?t.hi.toLowerCase():t.lo.toLowerCase();
+    out.push((Math.abs(d)>=40?'extremely':Math.abs(d)>=22?'quite':'a little')+' '+adj); });
+  return out; }
+function previewText(listEl, name){ const p=personaBits(listEl); return p.length?((name||'They')+' is '+joinList(p)+'.'):((name||'They')+' has a balanced, even personality.'); }
+function composePersona(name, gender, listEl, base, extra){
+  const who=gender?('You are '+(gender==='female'?'a woman':gender==='male'?'a man':'a person')+' named '+(name||'Companion')+'.'):('Your name is '+(name||'Companion')+'.');
+  const p=personaBits(listEl); const pers=p.length?('In personality, you are '+joinList(p)+'.'):'You have a balanced, even temperament.';
+  return [who,pers,(extra||'').trim()].filter(Boolean).join(' ')+(base?('\n\n'+base):'');
+}
+function genderPick(boxEl){ return boxEl.dataset.g||''; }
+function setGenderPick(boxEl,g){ boxEl.querySelectorAll('button').forEach(b=>b.classList.toggle('on', b.dataset.g===g)); boxEl.dataset.g=g; }
+function parseTraits(s){ try{ return JSON.parse(s||'{}')||{}; }catch(e){ return {}; } }
+
+// --- Create character modal ---
+function updateCreatePreview(){ $('#traitPreview').textContent=previewText($('#traitList'), $('#cName').value.trim()); }
+$('#cGender').querySelectorAll('button').forEach(b=>b.onclick=()=>setGenderPick($('#cGender'),b.dataset.g));
+$('#cName').oninput=updateCreatePreview;
+async function openCreate(){
+  const wsel=$('#cWorld'); wsel.innerHTML='';
+  worldState.worlds.forEach(w=>{ const o=document.createElement('option'); o.value=w.id; o.textContent=w.name; if(w.id===worldState.active_world)o.selected=true; wsel.appendChild(o); });
+  $('#cName').value=''; setGenderPick($('#cGender'),'female'); buildSliders($('#traitList'), null, updateCreatePreview); updateCreatePreview();
+  $('#cErr').textContent=''; $('#cPersona').value='';
+  const d=await api('/api/default-template'); baseDefaultPersona=d.persona||''; $('#cRules').value=d.rules||'';
+  openModal('createModal'); $('#cName').focus();
+}
+$('#cCreate').onclick=async()=>{
+  const name=$('#cName').value.trim(); if(!name){ $('#cErr').textContent='Give them a name first.'; return; }
+  $('#cCreate').disabled=true;
+  try{
+    const r=await api('/api/character/new',{world_id:parseInt($('#cWorld').value,10), name,
+      gender:genderPick($('#cGender')), traits:JSON.stringify(readSliders($('#traitList'))),
+      persona:composePersona(name, genderPick($('#cGender')), $('#traitList'), baseDefaultPersona, $('#cPersona').value),
+      rules:$('#cRules').value});
+    applyWorldState(r); closeModal('createModal'); await afterContextSwitch();
+  }catch(e){ $('#cErr').textContent='Could not create the character.'; }
+  $('#cCreate').disabled=false;
+};
+// Click a character to add them to the chat; click again to remove. One = talk to one,
+// two = talk to both. Always keeps at least one selected.
+async function toggleCharSel(id){
+  let sel=[worldState.active_char]; if(worldState.costar) sel.push(worldState.costar);
+  const i=sel.indexOf(id);
+  if(i>=0){ if(sel.length>1) sel.splice(i,1); else return; }   // never deselect the last one
+  else { sel.push(id); if(sel.length>2) sel.shift(); }          // max two; drop the oldest
+  const r=await api('/api/characters/active',{primary:sel[0], costar:sel[1]||0});
+  applyWorldState(r); await afterContextSwitch();
+}
+// Instant character delete: the chip vanishes NOW and we jump to another character,
+// then the server catches up. No reopen needed.
+async function deleteCharacter(id, name){
+  if(worldState.characters.length<=1){ alert('A world needs at least one character.'); return; }
+  if(!confirm(`Delete “${name}” and all of their conversations? This can’t be undone.`)) return;
+  worldState.characters = worldState.characters.filter(x=>x.id!==id);
+  if(worldState.active_char===id) worldState.active_char=(worldState.characters[0]||{}).id;
+  renderCharChips();
+  convId=null; $('#msgs').innerHTML='';
+  try{
+    const r=await api('/api/character/delete',{char_id:id});
+    if(r && r.ok) applyWorldState(r);
+  }catch(e){/* already gone from UI */}
+  await afterContextSwitch();
+}
+// After switching world/character, forget the open thread and load THAT
+// character's own conversations (their private memory).
+async function afterContextSwitch(){
+  convId=null;
+  const s=await api('/api/state');
+  applyWorldState(s);
+  renderConvs(s.conversations||[]);
+  if((s.conversations||[]).length) openConv(s.conversations[0].id);
+  else await newConv();
+}
+$('#worldSel').onchange=async e=>{
+  const r=await api('/api/world/select',{world_id:parseInt(e.target.value,10)});
+  applyWorldState(r); await afterContextSwitch();
+};
+$('#worldNew').onclick=async()=>{
+  const name=prompt('Name this world — a series, setting, or genre (e.g. “Xanth”, “Star Wars”, “Dragonlance”):');
+  if(!name||!name.trim()) return;
+  const r=await api('/api/world/new',{name:name.trim()});
+  applyWorldState(r); await afterContextSwitch();
+};
+$('#worldRename').onclick=async()=>{
+  const cur=(worldState.worlds.find(w=>w.id===worldState.active_world)||{}).name||'';
+  const name=prompt('Rename this world:', cur);
+  if(!name||!name.trim()) return;
+  const r=await api('/api/world/rename',{world_id:worldState.active_world,name:name.trim()});
+  applyWorldState(r);
+};
+$('#worldDelete').onclick=async()=>{
+  if(worldState.worlds.length<=1){ alert('This is your only world — create another before deleting this one.'); return; }
+  const cur=(worldState.worlds.find(w=>w.id===worldState.active_world)||{}).name||'this world';
+  if(!confirm(`Delete “${cur}” — its lore, characters, and every conversation in it? This can’t be undone.`)) return;
+  const r=await api('/api/world/delete',{world_id:worldState.active_world});
+  if(r.ok){ applyWorldState(r); await afterContextSwitch(); } else alert(r.error||'Could not delete.');
+};
+async function selectCharacter(id){
+  if(id===worldState.active_char) return;
+  const r=await api('/api/character/select',{char_id:id});
+  applyWorldState(r); await afterContextSwitch();
+}
+async function newCharacter(){
+  const name=prompt('Name this new character for this world:');
+  if(!name||!name.trim()) return;
+  const r=await api('/api/character/new',{name:name.trim()});
+  applyWorldState(r); await afterContextSwitch();
+  openPersona();   // let them set the personality straight away
+}
+
+// --- conversations ---
+function renderConvs(list){
+  const c = $('#convs'); c.innerHTML='';
+  list.forEach(cv=>{
+    const d=document.createElement('div'); d.className='conv'+(cv.id===convId?' active':'');
+    d.dataset.id=cv.id;
+    d.innerHTML = `<span>${esc(cv.title)}</span><span class="x">✕</span>`;
+    d.querySelector('span').onclick=()=>openConv(cv.id);
+    d.querySelector('.x').onclick=e=>{e.stopPropagation(); deleteConv(cv.id);};
+    c.appendChild(d);
+  });
+}
+// Instant, self-healing conversation delete: the row vanishes NOW, the message pane
+// clears if it was open, and we open the next thread (or a fresh one) — no reload,
+// no waiting on the server round-trip to see the change.
+async function deleteConv(id){
+  const el=$('#convs .conv[data-id="'+id+'"]'); if(el) el.remove();   // vanish instantly
+  const wasOpen=(id===convId);
+  if(wasOpen){ convId=0; $('#msgs').innerHTML=''; }
+  try{ await api('/api/conversation/delete',{conv_id:id}); }catch(e){}
+  // Reconcile from the server's authoritative list (no stale rows can sneak back in),
+  // then land on a real conversation so the user is never left on a dead thread.
+  const s=await api('/api/state').catch(()=>null);
+  const convs=(s&&s.conversations)||[];
+  renderConvs(convs);
+  if(wasOpen){
+    if(convs.length) openConv(convs[0].id);
+    else await newConv();
+  }
+}
+$('#newconv').onclick=newConv;
+async function newConv(){
+  convId=0; $('#msgs').innerHTML='';                 // instant blank slate
+  try{ const r=await api('/api/conversation/new'); convId=r.conv_id||0; }catch(e){}
+  const mr=await api('/api/messages?conv_id='+convId).catch(()=>({messages:[]}));
+  renderMsgs(mr.messages||[]);                        // shows "X is here. Type below…"
+  const s=await api('/api/state').catch(()=>null); if(s) renderConvs(s.conversations||[]);
+  updateChatWith(); closeDrawer();
+}
+// Delete the current thread entirely and drop into a fresh one — reuses the robust path.
+$('#clearChat').onclick=()=>{
+  if(!convId){ return; }
+  if(!confirm('Delete this entire chat and everything in it? This can’t be undone.')) return;
+  deleteConv(convId);
+};
+async function openConv(id){ convId=id; const r=await api('/api/messages?conv_id='+id);
+  renderMsgs(r.messages); refreshConvList(); closeDrawer(); }
+async function refresh(){ const s=await api('/api/state'); renderConvs(s.conversations); }
+async function refreshConvList(){ const s=await api('/api/state'); renderConvs(s.conversations); }
+
+// --- messages ---
+function renderMsgs(list){
+  const m=$('#msgs'); m.innerHTML='';
+  if(!list.length){
+    const {prim,co}=whoNames();
+    const who = co ? ('<b>'+esc(prim)+'</b> and <b>'+esc(co)+'</b> are here')
+                   : ('<b>'+esc(prim||'Your companion')+'</b> is here');
+    const how = co ? 'Type below to begin — write to both, or start with a name to talk to just one.'
+                   : 'Type below and press Enter to begin.';
+    m.innerHTML='<div class="empty">'+who+'.<br>'+how+'</div>';
+  } else {
+    list.forEach(msg=>addBubble(msg.role, msg.content, msg.id, msg.speaker));
+  }
+  m.scrollTop=m.scrollHeight;
+  $('#inp').focus();
+}
+function addBubble(role, text, id, speaker){
+  const em=$('#msgs .empty'); if(em) em.remove();
+  const row=document.createElement('div'); row.className='row '+(role==='user'?'user':'bot');
+  const b=document.createElement('div'); b.className='bubble';
+  if(speaker){ const sp=document.createElement('div'); sp.className='speaker'; sp.textContent=speaker; b.appendChild(sp); }
+  const tx=document.createElement('span'); tx.className='btext'; tx.textContent=text; b.appendChild(tx);
+  if(id!==undefined && id!==null){
+    const menu=document.createElement('span'); menu.className='menu'; menu.textContent='⋯';
+    menu.onclick=e=>{e.stopPropagation(); showPop(b, text, id, row);};
+    b.appendChild(menu);
+  }
+  row.appendChild(b); $('#msgs').appendChild(row); $('#msgs').scrollTop=$('#msgs').scrollHeight;
+  return b;
+}
+function showPop(bubble, text, id, row){
+  document.querySelectorAll('.pop').forEach(p=>p.remove());
+  const pop=document.createElement('div'); pop.className='pop';
+  pop.innerHTML='<div>Copy</div><div>Delete</div>';
+  pop.children[0].onclick=()=>{navigator.clipboard.writeText(text); pop.remove();};
+  pop.children[1].onclick=async()=>{await api('/api/message/delete',{msg_id:id}); row.remove(); pop.remove();};
+  bubble.appendChild(pop);
+  setTimeout(()=>document.addEventListener('click',()=>pop.remove(),{once:true}),0);
+}
+
+// --- send (all-at-once reply) ---
+const inp=$('#inp');
+inp.addEventListener('input',()=>{inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,160)+'px';});
+inp.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault(); send();} });
+$('#send').onclick=send;
+async function send(){
+  const text=inp.value.trim(); if(!text||busy) return;
+  busy=true; $('#send').disabled=true; inp.value=''; inp.style.height='auto';
+  addBubble('user', text);
+  const thinking=addBubble('bot',''); thinking.querySelector('.btext').innerHTML='<span class="thinking">…</span>';
+  try{
+    const r=await api('/api/chat',{conv_id:convId, text, mode:chatMode});
+    if(r.ok){ convId=r.conv_id;
+      thinking.parentElement.remove();          // drop the placeholder
+      // one bubble per reply — in a two-character chat each character gets their own,
+      // labeled with their name.
+      const reps=(r.replies&&r.replies.length)?r.replies:[{speaker:'',reply:r.reply,assistant_id:r.assistant_id}];
+      reps.forEach(rep=>addBubble('bot', rep.reply, rep.assistant_id, rep.speaker));
+      refreshConvList();
+    } else { thinking.querySelector('.btext').innerHTML='<span class="thinking">'+(r.error||'error')+'</span>'; }
+  }catch(e){ thinking.querySelector('.btext').innerHTML='<span class="thinking">connection lost</span>'; }
+  busy=false; $('#send').disabled=false; inp.focus();
+  $('#msgs').scrollTop=$('#msgs').scrollHeight;
+}
+
+// --- persona / Character card (edits the ACTIVE character) ---
+function updatePersonaPreview(){ $('#pTraitPreview').textContent=previewText($('#pTraitList'), $('#pName').value.trim()); }
+$('#pGender').querySelectorAll('button').forEach(b=>b.onclick=()=>{ setGenderPick($('#pGender'),b.dataset.g); });
+$('#pName').oninput=updatePersonaPreview;
+async function openPersona(){
+  const p=await api('/api/persona');
+  $('#pName').value=p.name; $('#pWorld').value=p.world; $('#pPersona').value=p.persona; $('#pRules').value=p.rules;
+  setGenderPick($('#pGender'), p.gender||'');
+  buildSliders($('#pTraitList'), parseTraits(p.traits), updatePersonaPreview); updatePersonaPreview();
+  const d=await api('/api/default-template'); baseDefaultPersona=d.persona||'';
+  openModal('personaModal');
+}
+$('#btnPersona').onclick=openPersona;
+// Rewrite the Persona text from the chart (name + gender + personality + your default base).
+$('#pRebuild').onclick=()=>{
+  $('#pPersona').value=composePersona($('#pName').value.trim(), genderPick($('#pGender')), $('#pTraitList'), baseDefaultPersona, '');
+};
+$('#savePersona').onclick=async()=>{
+  await api('/api/persona',{name:$('#pName').value, world:$('#pWorld').value,
+    persona:$('#pPersona').value, rules:$('#pRules').value,
+    gender:genderPick($('#pGender')), traits:JSON.stringify(readSliders($('#pTraitList')))});
+  closeModal('personaModal');
+  const s=await api('/api/state'); applyWorldState(s);
+};
+// ★ make the current Persona + World rules the template every NEW character starts from
+$('#setDefault').onclick=async()=>{
+  await api('/api/default-template',{persona:$('#pPersona').value, rules:$('#pRules').value});
+  $('#setDefault').textContent='✓ Default set';
+  setTimeout(()=>$('#setDefault').textContent='★ Set as default',1600);
+};
+// ↺ fill the Persona + rules fields with the current default template
+$('#loadDefault').onclick=async()=>{
+  const d=await api('/api/default-template');
+  $('#pPersona').value=d.persona; $('#pRules').value=d.rules;
+};
+
+// --- character memory (spans all their conversations) — for ANY character ---
+async function openMemory(cid){
+  const r=await api('/api/character/memory?char_id='+cid);
+  $('#memTitle').textContent=(r.name||'Character')+' — memory';
+  $('#memWho').textContent=r.name||'this character';
+  $('#memText').value=r.memory||'';
+  $('#memText').dataset.charId=cid;     // remember whose memory this modal is showing
+  openModal('memoryModal');
+}
+$('#btnMemory').onclick=()=>openMemory(worldState.active_char);
+$('#memSave').onclick=async()=>{
+  const cid=$('#memText').dataset.charId||worldState.active_char;
+  await api('/api/character/memory',{char_id:cid,memory:$('#memText').value});
+  closeModal('memoryModal');
+};
+$('#memClear').onclick=async()=>{
+  const cid=$('#memText').dataset.charId||worldState.active_char;
+  if(!confirm('Clear this character’s entire memory of you? This can’t be undone.')) return;
+  await api('/api/character/memory/clear',{char_id:cid});
+  $('#memText').value='';
+};
+
+// --- world lore digest (compression) ---
+async function loadDigest(){
+  const r=await api('/api/world/digest');
+  $('#digestText').value=r.digest||'';
+  $('#digestStatus').textContent = r.stories
+    ? (r.undigested>0 ? `${r.undigested} of ${r.stories} book(s) not yet compressed — click Compress.`
+                      : `All ${r.stories} book(s) compressed.`)
+    : 'No lore yet — add books first.';
+}
+$('#digestBuild').onclick=async()=>{
+  $('#digestStatus').textContent='Starting… (big books take several minutes; you can keep chatting)';
+  const r=await api('/api/world/digest/build',{});
+  if(!r.ok){ $('#digestStatus').textContent='⚠ '+(r.error||'failed'); return; }
+  pollDigest();
+};
+async function pollDigest(){
+  const s=await api('/api/world/digest/status');
+  if(s.status==='running'){ $('#digestStatus').textContent=(s.message||'Working…')+' '+Math.round((s.progress||0)*100)+'%'; setTimeout(pollDigest,3000); }
+  else if(s.status==='done'){ $('#digestStatus').textContent='✓ '+(s.message||'Done'); loadDigest(); }
+  else if(s.status==='error'){ $('#digestStatus').textContent='⚠ '+(s.message||'error'); }
+}
+$('#digestSave').onclick=async()=>{
+  await api('/api/world/digest',{world_id:worldState.active_world,digest:$('#digestText').value});
+  $('#digestStatus').textContent='Saved your edits.';
+};
+
+// --- archives (saved story/adventure runs) ---
+$('#saveArchive').onclick=async()=>{
+  if(!convId){ return; }
+  const def=(chatMode==='cyoa'?'Adventure':'Story');
+  const title=prompt('Save this '+(chatMode==='cyoa'?'adventure':'story')+' to your archive — name it:', def);
+  if(title===null) return;
+  const r=await api('/api/archive/save',{conv_id:convId, kind:chatMode, title:title.trim()||def});
+  if(r.ok){ $('#saveArchive').textContent='✓ Saved'; setTimeout(()=>$('#saveArchive').textContent='💾 Save to archive',1500); }
+  else alert(r.error||'Could not save.');
+};
+async function loadArchives(){
+  const r=await api('/api/archives'); const el=$('#archiveList');
+  if(!r.archives.length){ el.innerHTML='<div class="thinking" style="font-size:12px">No saved runs yet. Use 💾 in Story/Adventure mode.</div>'; return; }
+  el.innerHTML='';
+  r.archives.forEach(a=>{
+    const d=document.createElement('div'); d.className='arow';
+    const tag=(a.kind==='cyoa'?'🎲':'📖');
+    d.innerHTML=`<span class="t">${tag} ${esc(a.title)}</span><span class="grow"><a class="add">＋ lore</a><a class="del">✕</a></span>`;
+    d.querySelector('.add').onclick=async()=>{
+      d.querySelector('.add').textContent='embedding…';
+      const rr=await api('/api/archive/to-lore',{archive_id:a.id});
+      d.querySelector('.add').textContent = rr.ok ? '✓ added' : (rr.error||'failed');
+      loadStories();
+    };
+    d.querySelector('.del').onclick=async()=>{
+      if(!confirm(`Delete the archived “${a.title}”? This can’t be undone.`)) return;
+      const rr=await api('/api/archive/delete',{archive_id:a.id}); if(rr.ok) loadArchives();
+    };
+    el.appendChild(d);
+  });
+}
+
+// --- stories ---
+$('#btnStories').onclick=async()=>{
+  const w=(worldState.worlds.find(x=>x.id===worldState.active_world)||{}).name||'this world';
+  $('#loreWorld').textContent=w;
+  await loadStories(); await loadDigest(); await loadArchives(); openModal('storyModal'); };
+async function loadStories(){ const r=await api('/api/stories'); const el=$('#storyList');
+  el.innerHTML = r.stories.length? '' : '<div class="thinking" style="font-size:12px">No lore yet.</div>';
+  r.stories.forEach(s=>{ const d=document.createElement('div'); d.style.cssText='display:flex;gap:8px;font-size:13px;padding:4px 0';
+    d.innerHTML=`<span>${esc(s.title)} · ${s.chunks} chunks</span><span style="margin-left:auto;cursor:pointer;color:#a79fb8">✕</span>`;
+    d.querySelector('span:last-child').onclick=async()=>{await api('/api/story/delete',{story_id:s.id}); loadStories();};
+    el.appendChild(d); }); }
+$('#addStory').onclick=async()=>{ const title=$('#sTitle').value.trim()||'Untitled';
+  const text=$('#sText').value.trim(); if(!text) return;
+  $('#storyErr').textContent='Embedding… this can take a moment.'; $('#addStory').disabled=true;
+  const r=await api('/api/import',{title,text});
+  $('#addStory').disabled=false; $('#storyErr').textContent = r.ok? '' : (r.error||'failed');
+  if(r.ok){ $('#sTitle').value=''; $('#sText').value=''; loadStories(); } };
+
+// Upload one or more whole text files as lore.
+$('#loreFiles').onchange=async(e)=>{
+  const files=Array.from(e.target.files); if(!files.length) return;
+  $('#addStory').disabled=true; $('#loreFiles').disabled=true;
+  let done=0;
+  for(let i=0;i<files.length;i++){
+    const f=files[i];
+    $('#fileStatus').textContent=`Importing ${i+1}/${files.length}: ${f.name} — embedding…`;
+    try{
+      const text=await f.text();
+      if(text.trim()){
+        const title=f.name.replace(/\.(txt|md|markdown|text)$/i,'');
+        const r=await api('/api/import',{title,text});
+        if(r.ok) done++; else { $('#fileStatus').textContent=`Failed on ${f.name}: ${r.error||'error'}`; }
+      }
+    }catch(err){ $('#fileStatus').textContent=`Couldn't read ${f.name}.`; }
+  }
+  $('#fileStatus').textContent=`Added ${done} file${done===1?'':'s'} to your lore.`;
+  $('#addStory').disabled=false; $('#loreFiles').disabled=false;
+  $('#loreFiles').value=''; loadStories();
+};
+
+// Transcribe YouTube / audio → lore.
+$('#ytBtn').onclick=async()=>{
+  const url=$('#ytUrl').value.trim(); if(!url) return;
+  $('#transStatus').textContent='Starting…';
+  const r=await api('/api/transcribe/youtube',{url});
+  if(!r.ok){ $('#transStatus').textContent='⚠ '+(r.error||'failed'); return; }
+  $('#ytUrl').value=''; pollTranscribe();
+};
+$('#audioFile').onchange=async(e)=>{
+  const f=e.target.files[0]; if(!f) return;
+  $('#transStatus').textContent='Uploading '+f.name+'…';
+  const fd=new FormData(); fd.append('file',f);
+  let r; try{ r=await (await fetch('/api/transcribe/audio',{method:'POST',body:fd,headers:lkHeaders()})).json(); }
+  catch(err){ $('#transStatus').textContent='⚠ upload failed'; return; }
+  $('#audioFile').value='';
+  if(!r.ok){ $('#transStatus').textContent='⚠ '+(r.error||'failed'); return; }
+  pollTranscribe();
+};
+async function pollTranscribe(){
+  const s=await api('/api/transcribe/status');
+  if(s.status==='running'){ $('#transStatus').textContent=s.message||'Working…'; setTimeout(pollTranscribe,2000); }
+  else if(s.status==='done'){ $('#transStatus').textContent='✓ '+(s.message||'Done'); loadStories(); }
+  else if(s.status==='error'){ $('#transStatus').textContent='⚠ '+(s.message||'error'); }
+}
+
+// --- connect phone ---
+$('#btnPhone').onclick=async()=>{ const c=await api('/api/connection');
+  $('#phIp').value=c.ip; $('#phPort').value=c.port; $('#phToken').value=c.token;
+  openModal('phoneModal'); };
+
+function openModal(id){ $('#'+id).classList.remove('hidden'); }
+function closeModal(id){ $('#'+id).classList.add('hidden'); }
+function esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+</script>
+</body>
+</html>

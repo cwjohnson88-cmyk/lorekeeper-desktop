@@ -1,0 +1,2096 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+/* Minimal runtime for the Lorekeeper design ("dc" preview format).
+ * Runs the <x-dc> template + `class Component extends DCLogic` with reactivity,
+ * {{ }} bindings, <sc-if>, <sc-for>, and on* event handlers — no build step, offline.
+ * Replaces the design tool's support.js so the exact design runs in a real browser/WebView. */
+(function () {
+  var INST = null, ROOT = null, TPL = [];
+  var EVT = {
+    onClick: 'click', onInput: 'input', onChange: 'change', onSubmit: 'submit',
+    onKeyDown: 'keydown', onKeyUp: 'keyup', onFocus: 'focus', onBlur: 'blur',
+    onPointerDown: 'pointerdown', onPointerMove: 'pointermove', onPointerUp: 'pointerup',
+    onMouseDown: 'mousedown', onMouseUp: 'mouseup', onTouchStart: 'touchstart'
+  };
+
+  window.DCLogic = function () {};
+  window.DCLogic.prototype.setState = function (u) {
+    var p = (typeof u === 'function') ? u(this.state) : u;
+    this.state = Object.assign({}, this.state, p);
+    schedule();
+  };
+
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; render(); }); }
+
+  function methodsOf(obj) {
+    var names = {}, p = Object.getPrototypeOf(obj);
+    while (p && p !== Object.prototype) {
+      Object.getOwnPropertyNames(p).forEach(function (n) { if (n !== 'constructor') names[n] = 1; });
+      p = Object.getPrototypeOf(p);
+    }
+    return Object.keys(names);
+  }
+
+  function buildScope() {
+    var s = {};
+    Object.assign(s, INST.state || {});
+    try { if (typeof INST.renderVals === 'function') Object.assign(s, INST.renderVals() || {}); } catch (e) {}
+    methodsOf(INST).forEach(function (n) {
+      if (typeof INST[n] === 'function' && !(n in s)) s[n] = INST[n].bind(INST);
+    });
+    return s;
+  }
+
+  var CACHE = {};
+  function evalExpr(expr, scope) {
+    var fn = CACHE[expr];
+    if (!fn) {
+      try { fn = new Function('$s', 'with($s){ return (' + expr + '); }'); }
+      catch (e) { fn = function () { return undefined; }; }
+      CACHE[expr] = fn;
+    }
+    try { return fn.call(INST, scope); } catch (e) { return undefined; }
+  }
+  function stripBraces(v) { var m = v && v.match(/^\s*\{\{([\s\S]*)\}\}\s*$/); return m ? m[1].trim() : v; }
+  function interp(str, scope) {
+    return str.replace(/\{\{([\s\S]*?)\}\}/g, function (_, e) { var v = evalExpr(e.trim(), scope); return (v == null || v === false) ? '' : String(v); });
+  }
+
+  // A stable-ish key for focus restore on inputs/textarea.
+  function fkeyFor(node) {
+    var oi = node.getAttribute('onInput') || node.getAttribute('oninput') || '';
+    var ph = node.getAttribute('placeholder') || '';
+    return (oi + '|' + ph).replace(/\s+/g, '');
+  }
+
+  function compile(node, scope, out) {
+    if (node.nodeType === 3) {
+      var t = node.nodeValue;
+      out.appendChild(document.createTextNode(t.indexOf('{{') >= 0 ? interp(t, scope) : t));
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    var tag = node.tagName.toLowerCase();
+    if (tag === 'helmet') return;                 // styles already lifted to <head>
+    if (tag === 'x-dc') { for (var i = 0; i < node.childNodes.length; i++) compile(node.childNodes[i], scope, out); return; }
+
+    if (tag === 'sc-if') {
+      var cond = stripBraces(node.getAttribute('value') || '');
+      if (evalExpr(cond, scope)) for (var j = 0; j < node.childNodes.length; j++) compile(node.childNodes[j], scope, out);
+      return;
+    }
+    if (tag === 'sc-for') {
+      var list = evalExpr(stripBraces(node.getAttribute('list') || '[]'), scope) || [];
+      var asN = node.getAttribute('as') || 'item';
+      var idxN = node.getAttribute('index') || '$i';
+      var k = 0;
+      (Array.isArray(list) ? list : []).forEach(function (item) {
+        var cs = Object.assign({}, scope); cs[asN] = item; cs[idxN] = k++;
+        for (var m = 0; m < node.childNodes.length; m++) compile(node.childNodes[m], cs, out);
+      });
+      return;
+    }
+
+    var el = document.createElement(tag);
+    for (var a = 0; a < node.attributes.length; a++) {
+      var name = node.attributes[a].name, val = node.attributes[a].value;
+      if (name.indexOf('hint-') === 0) continue;
+      if (EVT[name]) {
+        (function (evName, expr) {
+          var handler = evalExpr(stripBraces(expr), scope);
+          if (typeof handler === 'function') el.addEventListener(evName, function (ev) { handler(ev); });
+        })(EVT[name], val);
+        continue;
+      }
+      el.setAttribute(name, val.indexOf('{{') >= 0 ? interp(val, scope) : val);
+    }
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') el.dataset.fkey = fkeyFor(node);
+    for (var c = 0; c < node.childNodes.length; c++) compile(node.childNodes[c], scope, el);
+    out.appendChild(el);
+  }
+
+  function render() {
+    var scope = buildScope();
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < TPL.length; i++) compile(TPL[i], scope, frag);
+    // preserve focus + caret across the full re-render (so typing works)
+    var act = document.activeElement, fkey = act && act.dataset && act.dataset.fkey;
+    var ss = null, se = null;
+    if (fkey) { try { ss = act.selectionStart; se = act.selectionEnd; } catch (e) {} }
+    ROOT.replaceChildren(frag);
+    if (fkey) {
+      var again = ROOT.querySelector('[data-fkey="' + (window.CSS && CSS.escape ? CSS.escape(fkey) : fkey) + '"]');
+      if (again) { again.focus(); if (ss != null) try { again.setSelectionRange(ss, se); } catch (e) {} }
+    }
+  }
+  window.__dcRender = render;   // let wired code force a re-render after async data loads
+
+  function mount() {
+    var xdc = document.querySelector('x-dc');
+    if (!xdc || typeof Component === 'undefined') { setTimeout(mount, 20); return; }
+    // lift <helmet> styles into <head>
+    var helm = xdc.querySelector('helmet');
+    if (helm) helm.querySelectorAll('style,link').forEach(function (s) { document.head.appendChild(s); });
+    // capture the template (children of x-dc, minus helmet)
+    TPL = [];
+    for (var i = 0; i < xdc.childNodes.length; i++) {
+      var n = xdc.childNodes[i];
+      if (n.nodeType === 1 && n.tagName.toLowerCase() === 'helmet') continue;
+      TPL.push(n.cloneNode(true));
+    }
+    ROOT = document.createElement('div');
+    ROOT.style.cssText = 'display:flex;justify-content:center;align-items:center;min-height:100dvh;';
+    xdc.replaceWith(ROOT);
+    INST = new Component();
+    window.__dc = INST;
+    if (typeof INST.componentDidMount === 'function') { try { INST.componentDidMount(); } catch (e) {} }
+    render();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+  else mount();
+})();
+
+</script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{margin:0;padding:0;}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,Roboto,sans-serif;background:radial-gradient(120% 90% at 50% -10%,#211a33 0%,#141220 46%,#0e0b16 100%);min-height:100dvh;display:flex;align-items:center;justify-content:center;color:#ece7f5;}
+input,textarea,button{font-family:inherit;color:inherit;}
+textarea{resize:none;}
+@keyframes lkSheetUp{from{transform:translateY(24px);opacity:0}to{transform:translateY(0);opacity:1}}
+@keyframes lkFade{from{opacity:0}to{opacity:1}}
+@keyframes lkRise{from{transform:translateY(10px);opacity:0}to{transform:translateY(0);opacity:1}}
+@keyframes lkPulse{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes lkBar{0%{transform:scaleX(0)}100%{transform:scaleX(1)}}
+@keyframes lkSpin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}
+@keyframes lkFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-11px)}}
+@keyframes lkStaffRise{from{transform:translateY(48px) scaleY(.35);opacity:0}to{transform:translateY(0) scaleY(1);opacity:1}}
+@keyframes lkRayGrow{from{opacity:0;transform:translateX(-50%) scaleY(.5)}to{opacity:1;transform:translateX(-50%) scaleY(1)}}
+@keyframes lkPop{0%{transform:scale(.7);opacity:0}60%{transform:scale(1.08)}100%{transform:scale(1);opacity:1}}
+</style>
+</helmet>
+<div style="--bg:#141220;--panel:#1d1a26;--panel2:#262230;--line:#332e40;--text:#ece7f5;--muted:#a79fb8;--faint:#6f6685;--brand:#9d7bff;--brandsoft:#b79cff;--user:#6b4bd6;width:min(100vw,440px);height:min(100dvh,940px);position:relative;display:flex;flex-direction:column;background:var(--bg);color:var(--text);overflow:hidden;border-radius:26px;box-shadow:0 40px 120px -30px #000,0 0 0 1px #241f31,0 0 60px -20px #6b4bd655;isolation:isolate;">
+
+  <!-- ===================== SPLASH ===================== -->
+  <sc-if value="{{ showSplash }}" hint-placeholder-val="{{ true }}">
+    <div onClick="{{ dismissSplash }}" style="position:absolute;inset:0;z-index:80;background:radial-gradient(130% 80% at 50% 12%,#241b3a 0%,#151021 55%,#0d0a15 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:34px;text-align:center;cursor:pointer;animation:lkFade .5s ease;">
+      <div style="position:relative;width:180px;height:158px;display:flex;align-items:flex-end;justify-content:center;">
+        <div style="position:absolute;left:50%;bottom:36px;width:76px;height:126px;transform:translateX(-50%);background:linear-gradient(to top,#9d7bff55,transparent 76%);filter:blur(7px);animation:lkRayGrow 1s .3s both;"></div>
+        <div style="position:absolute;left:50%;bottom:98px;transform:translateX(-50%);width:96px;height:96px;border-radius:50%;background:radial-gradient(circle,#b79cffaa,transparent 65%);animation:lkPulse 2.2s ease-in-out infinite;"></div>
+        <div style="position:absolute;left:50%;bottom:46px;transform:translateX(-50%);animation:lkStaffRise 1s cubic-bezier(.2,.8,.2,1) both;">
+          <div style="animation:lkFloat 2.8s ease-in-out infinite 1s;display:flex;flex-direction:column;align-items:center;">
+            <div style="width:21px;height:21px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#fff,#c9b3ff 45%,#8a63f0);box-shadow:0 0 28px 5px #9d7bffcc,0 0 9px 1px #fff;"></div>
+            <div style="width:6px;height:80px;margin-top:-2px;border-radius:3px;background:linear-gradient(to bottom,#c9b3ff,#6b4bd6 28%,#3a2f18 58%,#5a4526);box-shadow:0 0 12px -2px #9d7bff88;"></div>
+          </div>
+        </div>
+        <div style="position:relative;width:152px;height:66px;">
+          <div style="position:absolute;left:2px;bottom:0;width:75px;height:60px;background:linear-gradient(135deg,#322850,#1c1730);border:1px solid #4a3d6b;transform:perspective(320px) rotateY(26deg);transform-origin:right bottom;border-radius:7px 2px 3px 9px;box-shadow:-5px 7px 18px -7px #000;"></div>
+          <div style="position:absolute;right:2px;bottom:0;width:75px;height:60px;background:linear-gradient(225deg,#322850,#1c1730);border:1px solid #4a3d6b;transform:perspective(320px) rotateY(-26deg);transform-origin:left bottom;border-radius:2px 7px 9px 3px;box-shadow:5px 7px 18px -7px #000;"></div>
+          <div style="position:absolute;left:50%;bottom:2px;transform:translateX(-50%);width:3px;height:56px;background:#4a3d6b;border-radius:2px;"></div>
+        </div>
+      </div>
+      <div style="font-size:32px;font-weight:750;letter-spacing:-.5px;margin-top:26px;animation:lkRise .9s .15s both cubic-bezier(.2,.8,.2,1);">Lorekeeper</div>
+      <div style="margin-top:10px;color:var(--muted);font-size:12.5px;letter-spacing:.26em;text-transform:uppercase;animation:lkFade 1.1s .55s both;">Private · Offline · Encrypted</div>
+      <div style="position:absolute;bottom:40px;color:var(--faint);font-size:12px;letter-spacing:.05em;animation:lkPulse 2s .9s infinite;">Tap to enter</div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== LOCK / VAULT ===================== -->
+  <sc-if value="{{ isLocked }}" hint-placeholder-val="{{ true }}">
+    <div style="position:absolute;inset:0;z-index:60;background:radial-gradient(130% 80% at 50% 8%,#241b3a 0%,#151021 55%,#0f0b18 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:34px 30px;text-align:center;animation:lkFade .4s ease;">
+      <div style="width:66px;height:66px;border-radius:20px;background:linear-gradient(160deg,#2b2340,#1c1730);border:1px solid #3a3350;display:flex;align-items:center;justify-content:center;box-shadow:0 0 40px -8px #9d7bff66;margin-bottom:22px;">
+        <div style="width:23px;height:19px;border-radius:5px;background:var(--brandsoft);position:relative;box-shadow:0 0 18px -2px #9d7bffaa;">
+          <div style="position:absolute;left:50%;bottom:15px;transform:translateX(-50%);width:15px;height:15px;border:3px solid var(--brandsoft);border-bottom:none;border-radius:9px 9px 0 0;"></div>
+          <div style="position:absolute;left:50%;top:6px;transform:translateX(-50%);width:4px;height:6px;border-radius:2px;background:#1c1730;"></div>
+        </div>
+      </div>
+      <div style="font-size:27px;font-weight:700;letter-spacing:-.3px;">Lorekeeper</div>
+      <div style="margin-top:8px;color:var(--muted);font-size:13.5px;letter-spacing:.24em;text-transform:uppercase;">Private · Offline · Encrypted</div>
+
+      <div style="width:100%;max-width:320px;margin-top:34px;text-align:left;">
+        <label style="font-size:12px;color:var(--faint);letter-spacing:.05em;text-transform:uppercase;">{{ lockLabel }}</label>
+        <input type="password" placeholder="Passphrase" value="{{ pass }}" onInput="{{ onPass }}" style="margin-top:8px;width:100%;background:#1a1526;border:1px solid var(--line);border-radius:14px;padding:15px 16px;font-size:16px;outline:none;letter-spacing:.15em;"/>
+        <sc-if value="{{ firstRun }}" hint-placeholder-val="{{ false }}">
+          <input type="password" placeholder="Confirm passphrase" value="{{ pass2 }}" onInput="{{ onPass2 }}" style="margin-top:11px;width:100%;background:#1a1526;border:1px solid var(--line);border-radius:14px;padding:15px 16px;font-size:16px;outline:none;letter-spacing:.15em;"/>
+          <div style="margin-top:14px;display:flex;gap:9px;align-items:flex-start;background:#2a1c1c;border:1px solid #4d2f31;border-radius:12px;padding:11px 13px;">
+            <span style="font-size:15px;line-height:1.2;">⚠️</span>
+            <span style="font-size:12.5px;color:#e6b7ba;line-height:1.5;">There is no recovery. If you forget this passphrase, your vault is gone forever. Nothing leaves this device.</span>
+          </div>
+        </sc-if>
+        <button onClick="{{ unlock }}" style="margin-top:18px;width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:14px;padding:15px;font-size:16px;font-weight:650;color:#fff;cursor:pointer;box-shadow:0 10px 26px -10px #7c56e6;">{{ unlockLabel }}</button>
+        <button onClick="{{ toggleFirstRun }}" style="margin-top:14px;width:100%;background:none;border:none;color:var(--brandsoft);font-size:13.5px;cursor:pointer;">{{ toggleFirstRunLabel }}</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== HEADERS ===================== -->
+  <sc-if value="{{ isChat }}" hint-placeholder-val="{{ true }}">
+    <div style="flex:0 0 auto;padding:14px 16px 12px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);z-index:5;">
+      <div style="display:flex;align-items:center;gap:11px;">
+        <div style="display:flex;margin-right:2px;">
+          <sc-for list="{{ activeAvatars }}" as="a" hint-placeholder-count="2">
+            <div style="width:38px;height:38px;border-radius:12px;background:{{ a.tint }};border:1.5px solid {{ a.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:{{ a.color }};margin-left:-8px;box-shadow:0 3px 10px -3px #000;">{{ a.initial }}</div>
+          </sc-for>
+        </div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:10.5px;color:var(--faint);letter-spacing:.12em;text-transform:uppercase;">Talking to</div>
+          <div style="font-size:17.5px;font-weight:700;letter-spacing:-.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ headerTitle }}</div>
+        </div>
+        <button onClick="{{ toggleSelectMode }}" title="Select messages" style="width:38px;height:38px;border-radius:11px;background:{{ selBtnBg }};border:1px solid {{ selBtnBorder }};color:{{ selBtnColor }};cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .16s;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 12l3 3 5-6"/></svg>
+        </button>
+        <button onClick="{{ openConversations }}" title="Conversations" style="width:38px;height:38px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        </button>
+        <button onClick="{{ openChatMenu }}" title="Chat actions" style="width:38px;height:38px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+        </button>
+      </div>
+      <div style="display:flex;gap:5px;margin-top:12px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:4px;">
+        <sc-for list="{{ modeSegs }}" as="s" hint-placeholder-count="3">
+          <button onClick="{{ s.onClick }}" style="flex:1;border:none;border-radius:9px;padding:8px 4px;font-size:13px;font-weight:600;cursor:pointer;background:{{ s.bg }};color:{{ s.color }};box-shadow:{{ s.shadow }};transition:all .18s ease;">{{ s.label }}</button>
+        </sc-for>
+      </div>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isWorlds }}" hint-placeholder-val="{{ false }}">
+    <div style="flex:0 0 auto;padding:20px 18px 14px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);display:flex;align-items:flex-end;justify-content:space-between;">
+      <div><div style="font-size:11px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;">Your vault</div><div style="font-size:24px;font-weight:750;letter-spacing:-.4px;margin-top:2px;">Worlds</div></div>
+      <button onClick="{{ newWorld }}" style="display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:9px 13px;color:var(--brandsoft);font-size:13.5px;font-weight:600;cursor:pointer;"><span style="font-size:16px;line-height:0;">＋</span>New</button>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isChars }}" hint-placeholder-val="{{ false }}">
+    <div style="flex:0 0 auto;padding:20px 18px 14px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);display:flex;align-items:flex-end;justify-content:space-between;">
+      <div><div style="font-size:11px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;">{{ activeWorldName }}</div><div style="font-size:24px;font-weight:750;letter-spacing:-.4px;margin-top:2px;">Characters</div></div>
+      <button onClick="{{ openCreateChar }}" style="display:flex;align-items:center;gap:6px;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:9px 13px;color:#fff;font-size:13.5px;font-weight:650;cursor:pointer;box-shadow:0 8px 20px -10px #7c56e6;"><span style="font-size:16px;line-height:0;">＋</span>Create</button>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isLore }}" hint-placeholder-val="{{ false }}">
+    <div style="flex:0 0 auto;padding:20px 18px 14px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);">
+      <div style="font-size:11px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;">{{ activeWorldName }}</div><div style="font-size:24px;font-weight:750;letter-spacing:-.4px;margin-top:2px;">Lore</div>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isSettings }}" hint-placeholder-val="{{ false }}">
+    <div style="flex:0 0 auto;padding:20px 18px 14px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);">
+      <div style="font-size:11px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;">Connection</div><div style="font-size:24px;font-weight:750;letter-spacing:-.4px;margin-top:2px;">Settings</div>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isCampaign }}" hint-placeholder-val="{{ false }}">
+    <div style="flex:0 0 auto;padding:20px 18px 14px;background:linear-gradient(180deg,#1a1626,#171320);border-bottom:1px solid var(--line);display:flex;align-items:flex-end;justify-content:space-between;">
+      <div><div style="font-size:11px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;">Dice &amp; destiny</div><div style="font-size:24px;font-weight:750;letter-spacing:-.4px;margin-top:2px;">Campaigns</div></div>
+      <button onClick="{{ openCampaign }}" style="display:flex;align-items:center;gap:6px;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:9px 13px;color:#fff;font-size:13.5px;font-weight:650;cursor:pointer;box-shadow:0 8px 20px -10px #7c56e6;"><span style="font-size:16px;line-height:0;">＋</span>New</button>
+    </div>
+  </sc-if>
+
+  <!-- ===================== BODY ===================== -->
+  <div style="flex:1;min-height:0;position:relative;">
+
+    <!-- CHAT -->
+    <sc-if value="{{ isChat }}" hint-placeholder-val="{{ true }}">
+      <div style="position:absolute;inset:0;display:flex;flex-direction:column;">
+        <div style="flex:1;min-height:0;overflow-y:auto;padding:18px 15px 8px;display:flex;flex-direction:column;gap:14px;">
+          <div style="align-self:center;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:5px 13px;font-size:11.5px;color:var(--muted);letter-spacing:.03em;">{{ sceneLabel }}</div>
+          <sc-for list="{{ messages }}" as="m" hint-placeholder-count="4">
+            <sc-if value="{{ m.isUser }}" hint-placeholder-val="{{ false }}">
+              <div onClick="{{ m.onRowClick }}" style="width:100%;display:flex;align-items:center;gap:11px;justify-content:flex-end;animation:lkRise .32s ease;">
+                <sc-if value="{{ m.selectMode }}" hint-placeholder-val="{{ false }}">
+                  <div style="flex:0 0 auto;width:24px;height:24px;border-radius:7px;border:2px solid {{ m.chkBorder }};background:{{ m.chkBg }};display:flex;align-items:center;justify-content:center;cursor:pointer;">
+                    <sc-if value="{{ m.checked }}" hint-placeholder-val="{{ false }}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+                  </div>
+                </sc-if>
+                <div style="max-width:82%;display:flex;flex-direction:column;align-items:flex-end;">
+                  <div style="background:linear-gradient(180deg,#7856dd,#5f43c4);color:#fff;padding:12px 15px;border-radius:19px 19px 5px 19px;font-size:15.5px;line-height:1.5;box-shadow:0 6px 18px -10px #6b4bd6;">{{ m.text }}</div>
+                  <div style="font-size:10.5px;color:var(--faint);margin-top:4px;padding-right:4px;">You · {{ m.time }}</div>
+                </div>
+              </div>
+            </sc-if>
+            <sc-if value="{{ m.isChar }}" hint-placeholder-val="{{ true }}">
+              <div onClick="{{ m.onRowClick }}" style="width:100%;display:flex;align-items:flex-start;gap:11px;justify-content:flex-start;animation:lkRise .32s ease;">
+                <sc-if value="{{ m.selectMode }}" hint-placeholder-val="{{ false }}">
+                  <div style="flex:0 0 auto;width:24px;height:24px;border-radius:7px;border:2px solid {{ m.chkBorder }};background:{{ m.chkBg }};display:flex;align-items:center;justify-content:center;cursor:pointer;margin-top:22px;">
+                    <sc-if value="{{ m.checked }}" hint-placeholder-val="{{ false }}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+                  </div>
+                </sc-if>
+                <div style="max-width:88%;display:flex;gap:10px;">
+                  <div style="flex:0 0 auto;width:34px;height:34px;border-radius:11px;background:{{ m.tint }};border:1.5px solid {{ m.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13.5px;color:{{ m.color }};margin-top:16px;">{{ m.initial }}</div>
+                  <div style="min-width:0;">
+                    <div style="font-size:12.5px;font-weight:700;color:{{ m.color }};margin:0 0 4px 4px;letter-spacing:.01em;">{{ m.speaker }}</div>
+                    <div style="background:var(--panel);border:1px solid var(--line);padding:12px 15px;border-radius:5px 19px 19px 19px;font-size:15.5px;line-height:1.62;color:#efeaf7;">{{ m.text }}</div>
+                  </div>
+                </div>
+              </div>
+            </sc-if>
+          </sc-for>
+          <sc-if value="{{ isAdventure }}" hint-placeholder-val="{{ false }}">
+            <div style="align-self:stretch;margin-top:2px;background:linear-gradient(180deg,#211a33,#1b1528);border:1px solid #3a3152;border-radius:16px;padding:14px 16px;">
+              <div style="font-size:11px;color:var(--brandsoft);letter-spacing:.12em;text-transform:uppercase;margin-bottom:7px;">What do you do?</div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <sc-for list="{{ advChoices }}" as="c" hint-placeholder-count="3">
+                  <button onClick="{{ c.onClick }}" style="text-align:left;background:#241d36;border:1px solid var(--line);border-radius:11px;padding:11px 13px;color:var(--text);font-size:14px;cursor:pointer;line-height:1.4;">{{ c.label }}</button>
+                </sc-for>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+
+        <!-- SELECTION BAR -->
+        <sc-if value="{{ selectMode }}" hint-placeholder-val="{{ false }}">
+          <div style="flex:0 0 auto;padding:11px 14px calc(12px + env(safe-area-inset-bottom,0px));background:var(--panel);border-top:1px solid var(--line);display:flex;align-items:center;gap:11px;animation:lkRise .2s ease;">
+            <button onClick="{{ toggleSelectMode }}" style="background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:11px 15px;color:var(--muted);font-size:14px;font-weight:600;cursor:pointer;">Cancel</button>
+            <div style="flex:1;text-align:center;font-size:14px;font-weight:600;color:var(--text);">{{ selCountLabel }}</div>
+            <button onClick="{{ deleteSelected }}" disabled="{{ noneChecked }}" style="display:flex;align-items:center;gap:8px;background:{{ deleteBtnBg }};border:1px solid {{ deleteBtnBorder }};border-radius:11px;padding:11px 16px;color:{{ deleteBtnColor }};font-size:14px;font-weight:650;cursor:pointer;">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/></svg>
+              Delete
+            </button>
+          </div>
+        </sc-if>
+
+        <!-- COMPOSER -->
+        <sc-if value="{{ composerVisible }}" hint-placeholder-val="{{ true }}">
+        <div style="flex:0 0 auto;padding:10px 12px 12px;background:linear-gradient(180deg,#17131f00,#171320);border-top:1px solid var(--line);">
+          <div style="display:flex;align-items:flex-end;gap:9px;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:7px 8px 7px 15px;">
+            <textarea rows="1" placeholder="{{ composerHint }}" value="{{ draft }}" onInput="{{ onDraft }}" style="flex:1;background:none;border:none;outline:none;font-size:15.5px;line-height:1.45;max-height:120px;min-height:24px;padding:6px 0;color:var(--text);"></textarea>
+            <button onClick="{{ toggleMic }}" title="Voice" style="flex:0 0 auto;width:40px;height:40px;border-radius:50%;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4"/></svg>
+            </button>
+            <button onClick="{{ send }}" title="Send" style="flex:0 0 auto;width:40px;height:40px;border-radius:50%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 16px -8px #7c56e6;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg>
+            </button>
+          </div>
+        </div>
+        </sc-if>
+      </div>
+    </sc-if>
+
+    <!-- WORLDS -->
+    <sc-if value="{{ isWorlds }}" hint-placeholder-val="{{ false }}">
+      <div style="position:absolute;inset:0;overflow-y:auto;padding:16px 16px 20px;display:flex;flex-direction:column;gap:12px;">
+        <sc-for list="{{ worlds }}" as="w" hint-placeholder-count="3">
+          <div onClick="{{ w.onSelect }}" style="background:{{ w.bg }};border:1px solid {{ w.border }};border-radius:18px;padding:16px;cursor:pointer;position:relative;overflow:hidden;transition:all .2s ease;">
+            <div style="display:flex;align-items:center;gap:13px;">
+              <div style="flex:0 0 auto;width:46px;height:46px;border-radius:14px;background:{{ w.tint }};display:flex;align-items:center;justify-content:center;font-size:22px;">{{ w.glyph }}</div>
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;align-items:center;gap:8px;"><span style="font-size:17px;font-weight:700;letter-spacing:-.2px;">{{ w.name }}</span><sc-if value="{{ w.active }}" hint-placeholder-val="{{ false }}"><span style="font-size:10px;font-weight:700;color:var(--brandsoft);background:#2b2340;border:1px solid #3d3358;border-radius:20px;padding:2px 8px;letter-spacing:.06em;">ACTIVE</span></sc-if></div>
+                <div style="font-size:13px;color:var(--muted);margin-top:3px;line-height:1.4;">{{ w.desc }}</div>
+              </div>
+              <button onClick="{{ w.onMenu }}" style="flex:0 0 auto;width:32px;height:32px;border-radius:9px;background:#00000030;border:1px solid var(--line);color:var(--muted);cursor:pointer;">⋯</button>
+            </div>
+            <div style="display:flex;gap:16px;margin-top:13px;padding-top:12px;border-top:1px solid var(--line);">
+              <div style="font-size:12.5px;color:var(--muted);"><span style="color:var(--text);font-weight:650;">{{ w.lore }}</span> lore</div>
+              <div style="font-size:12.5px;color:var(--muted);"><span style="color:var(--text);font-weight:650;">{{ w.chars }}</span> characters</div>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </sc-if>
+
+    <!-- CHARACTERS -->
+    <sc-if value="{{ isChars }}" hint-placeholder-val="{{ false }}">
+      <div style="position:absolute;inset:0;overflow-y:auto;padding:14px 16px 20px;">
+        <div style="background:linear-gradient(180deg,#211a33,#1b1528);border:1px solid #352c4e;border-radius:16px;padding:13px 15px;margin-bottom:16px;">
+          <div style="font-size:11px;color:var(--brandsoft);letter-spacing:.1em;text-transform:uppercase;">In this conversation</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+            <sc-for list="{{ selectedChips }}" as="c" hint-placeholder-count="2">
+              <div style="display:flex;align-items:center;gap:7px;background:{{ c.tint }};border:1px solid {{ c.color }};border-radius:20px;padding:5px 6px 5px 10px;">
+                <span style="font-size:13.5px;font-weight:650;color:{{ c.color }};">{{ c.name }}</span>
+                <button onClick="{{ c.onRemove }}" style="width:19px;height:19px;border-radius:50%;background:#00000040;border:none;color:{{ c.color }};font-size:13px;line-height:1;cursor:pointer;">×</button>
+              </div>
+            </sc-for>
+            <sc-if value="{{ noneSelected }}" hint-placeholder-val="{{ false }}"><span style="font-size:13px;color:var(--faint);padding:5px 2px;">Tap characters below to add them to the conversation.</span></sc-if>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <sc-for list="{{ charCards }}" as="c" hint-placeholder-count="3">
+            <div style="background:var(--panel);border:1px solid {{ c.border }};border-radius:16px;padding:13px;display:flex;align-items:center;gap:13px;transition:all .18s ease;">
+              <div onClick="{{ c.onToggle }}" style="flex:0 0 auto;width:50px;height:50px;border-radius:15px;background:{{ c.tint }};border:2px solid {{ c.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:19px;color:{{ c.color }};cursor:pointer;position:relative;">
+                {{ c.initial }}
+                <sc-if value="{{ c.selected }}" hint-placeholder-val="{{ false }}"><div style="position:absolute;bottom:-4px;right:-4px;width:19px;height:19px;border-radius:50%;background:{{ c.color }};border:2px solid var(--panel);color:#141220;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;">✓</div></sc-if>
+              </div>
+              <div onClick="{{ c.onToggle }}" style="flex:1;min-width:0;cursor:pointer;">
+                <div style="font-size:16px;font-weight:700;">{{ c.name }}</div>
+                <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">{{ c.role }} · {{ c.gender }}</div>
+                <div style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;font-size:11px;font-weight:600;color:var(--brandsoft);background:#241c3a;border:1px solid #3d3358;border-radius:20px;padding:3px 9px;">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>{{ c.voiceName }}
+                </div>
+              </div>
+              <button onClick="{{ c.onMenu }}" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:16px;">⋯</button>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- LORE -->
+    <sc-if value="{{ isLore }}" hint-placeholder-val="{{ false }}">
+      <div style="position:absolute;inset:0;overflow-y:auto;padding:16px 16px 20px;">
+        <div style="display:flex;gap:5px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:16px;">
+          <sc-for list="{{ loreTabs }}" as="t" hint-placeholder-count="3">
+            <button onClick="{{ t.onClick }}" style="flex:1;border:none;border-radius:9px;padding:8px 4px;font-size:13px;font-weight:600;cursor:pointer;background:{{ t.bg }};color:{{ t.color }};transition:all .16s;">{{ t.label }}</button>
+          </sc-for>
+        </div>
+
+        <sc-if value="{{ loreIsBooks }}" hint-placeholder-val="{{ true }}">
+          <div>
+            <button onClick="{{ openImport }}" style="width:100%;display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#211a33,#1b1528);border:1px dashed #4a3f6b;border-radius:15px;padding:15px;cursor:pointer;color:var(--text);text-align:left;margin-bottom:14px;">
+              <div style="width:40px;height:40px;border-radius:12px;background:#2b2340;display:flex;align-items:center;justify-content:center;font-size:19px;">＋</div>
+              <div><div style="font-size:15px;font-weight:650;">Import lore</div><div style="font-size:12.5px;color:var(--muted);margin-top:1px;">Paste · text file · YouTube · audiobook</div></div>
+            </button>
+            <div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;margin:4px 2px 10px;">Source books · {{ storyCount }}</div>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <sc-for list="{{ stories }}" as="s" hint-placeholder-count="3">
+                <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px;display:flex;align-items:center;gap:12px;">
+                  <div style="flex:0 0 auto;width:38px;height:44px;border-radius:6px;background:{{ s.tint }};border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:17px;">{{ s.glyph }}</div>
+                  <div style="flex:1;min-width:0;">
+                    <div style="font-size:14.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ s.title }}</div>
+                    <div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ s.meta }}</div>
+                    <div style="display:inline-flex;align-items:center;gap:5px;margin-top:7px;font-size:10.5px;font-weight:650;letter-spacing:.03em;color:{{ s.badgeColor }};background:{{ s.badgeBg }};border:1px solid {{ s.badgeBorder }};border-radius:20px;padding:3px 9px;"><span style="width:6px;height:6px;border-radius:50%;background:{{ s.badgeColor }};"></span>{{ s.badgeLabel }}</div>
+                  </div>
+                  <button onClick="{{ s.onDelete }}" style="flex:0 0 auto;width:32px;height:32px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);color:var(--faint);cursor:pointer;align-self:flex-start;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/></svg>
+                  </button>
+                </div>
+              </sc-for>
+            </div>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{ loreIsDigest }}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <!-- select books -->
+            <div style="background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;">
+              <div style="font-size:15px;font-weight:700;">Choose books to compress</div>
+              <div style="font-size:12.5px;color:var(--muted);margin-top:5px;line-height:1.4;">Fold selected books into one compact digest that stays in every reply.</div>
+              <sc-if value="{{ hasDigestBooks }}" hint-placeholder-val="{{ true }}">
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:13px;">
+                  <sc-for list="{{ digestBooks }}" as="b" hint-placeholder-count="3">
+                    <div onClick="{{ b.onToggle }}" style="display:flex;align-items:center;gap:11px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:11px 12px;cursor:pointer;">
+                      <div style="flex:0 0 auto;width:22px;height:22px;border-radius:6px;border:2px solid {{ b.chkBorder }};background:{{ b.chkBg }};display:flex;align-items:center;justify-content:center;">
+                        <sc-if value="{{ b.selected }}" hint-placeholder-val="{{ false }}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+                      </div>
+                      <span style="font-size:16px;">{{ b.glyph }}</span>
+                      <div style="flex:1;min-width:0;"><div style="font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ b.title }}</div><div style="font-size:11.5px;color:var(--muted);">{{ b.meta }}</div></div>
+                    </div>
+                  </sc-for>
+                </div>
+              </sc-if>
+              <sc-if value="{{ digestBuilding }}" hint-placeholder-val="{{ false }}">
+                <div style="margin-top:14px;">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--brandsoft);margin-bottom:6px;"><span>Compressing lore…</span><span>{{ digestPct }}%</span></div>
+                  <div style="height:7px;background:#171320;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ digestPct }}%;background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;transition:width .3s;"></div></div>
+                </div>
+              </sc-if>
+              <button onClick="{{ buildDigest }}" disabled="{{ digestBuildDisabled }}" style="margin-top:13px;width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:12px;padding:13px;color:#fff;font-weight:650;font-size:14px;cursor:pointer;opacity:{{ digestBtnOpacity }};">Compress {{ digestSelCount }} → digest</button>
+            </div>
+
+            <!-- world picker after compression -->
+            <sc-if value="{{ digestDone }}" hint-placeholder-val="{{ false }}">
+              <div style="background:linear-gradient(180deg,#241c3a,#1b1528);border:1px solid #4a3d6b;border-radius:15px;padding:15px;animation:lkRise .25s ease;">
+                <div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">✨</span><div style="font-size:15px;font-weight:700;">Compression complete</div></div>
+                <div style="font-size:12.5px;color:var(--muted);margin-top:5px;line-height:1.45;">Which world should this digest belong to?</div>
+                <div style="display:flex;flex-wrap:wrap;gap:7px;margin-top:11px;">
+                  <sc-for list="{{ digestWorldChips }}" as="w" hint-placeholder-count="3">
+                    <button onClick="{{ w.onClick }}" style="background:{{ w.bg }};border:1px solid {{ w.border }};border-radius:20px;padding:8px 14px;font-size:13.5px;font-weight:600;color:{{ w.color }};cursor:pointer;">{{ w.name }}</button>
+                  </sc-for>
+                </div>
+                <button onClick="{{ saveDigestToWorld }}" style="margin-top:13px;width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:12px;padding:13px;color:#fff;font-weight:650;font-size:14px;cursor:pointer;">Save digest to {{ digestWorldName }}</button>
+              </div>
+            </sc-if>
+
+            <!-- editable digest -->
+            <div style="background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <div style="font-size:15px;font-weight:700;">Digest</div>
+                <div style="font-size:11px;color:var(--muted);background:#171320;border:1px solid var(--line);border-radius:20px;padding:3px 9px;">Always in context</div>
+              </div>
+              <textarea value="{{ digestText }}" onInput="{{ onDigest }}" style="margin-top:12px;width:100%;height:170px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:13.5px;line-height:1.6;outline:none;color:#e2dcef;"></textarea>
+              <button onClick="{{ saveDigest }}" style="margin-top:11px;width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;color:var(--text);font-weight:600;font-size:14px;cursor:pointer;">Save edits</button>
+            </div>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{ loreIsArchive }}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;flex-direction:column;gap:11px;">
+            <div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin:0 2px 4px;">Saved Story &amp; Adventure runs. Fold a run back into the world's lore, or delete it.</div>
+            <sc-for list="{{ archives }}" as="a" hint-placeholder-count="2">
+              <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <span style="font-size:10px;font-weight:700;letter-spacing:.08em;color:{{ a.color }};background:{{ a.tint }};border:1px solid {{ a.color }};border-radius:20px;padding:3px 9px;">{{ a.kind }}</span>
+                  <span style="font-size:15px;font-weight:650;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ a.title }}</span>
+                </div>
+                <div style="font-size:11px;color:var(--faint);margin-top:6px;">{{ a.meta }}</div>
+                <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.5;">{{ a.excerpt }}</div>
+                <div style="display:flex;gap:9px;margin-top:12px;">
+                  <sc-if value="{{ a.isCampaign }}" hint-placeholder-val="{{ false }}">
+                    <button onClick="{{ a.onResume }}" style="flex:1;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:10px;padding:9px;color:#fff;font-size:13px;font-weight:650;cursor:pointer;">Resume campaign ›</button>
+                  </sc-if>
+                  <sc-if value="{{ a.notCampaign }}" hint-placeholder-val="{{ true }}">
+                    <button onClick="{{ a.onToLore }}" style="flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px;color:var(--brandsoft);font-size:13px;font-weight:600;cursor:pointer;">Add back to lore</button>
+                  </sc-if>
+                  <button onClick="{{ a.onDelete }}" style="background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 14px;color:var(--faint);font-size:13px;cursor:pointer;">Delete</button>
+                </div>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+    </sc-if>
+
+    <!-- SETTINGS -->
+    <sc-if value="{{ isSettings }}" hint-placeholder-val="{{ false }}">
+      <div style="position:absolute;inset:0;overflow-y:auto;padding:16px 16px 20px;display:flex;flex-direction:column;gap:16px;">
+        <div style="background:linear-gradient(160deg,#241b3a,#1a1528);border:1px solid #3a3152;border-radius:16px;padding:16px;">
+          <div style="display:flex;align-items:center;gap:8px;"><span style="width:9px;height:9px;border-radius:50%;background:#7ee0a6;box-shadow:0 0 10px #7ee0a6;animation:lkPulse 2s infinite;"></span><span style="font-size:13px;font-weight:650;">Mirroring this PC</span></div>
+          <div style="font-size:12.5px;color:var(--muted);margin-top:6px;line-height:1.5;">The model runs on your PC. This phone shows the PC's screen over Wi-Fi — one brain, always in sync.</div>
+        </div>
+
+        <div>
+          <div style="font-size:11px;color:var(--faint);letter-spacing:.12em;text-transform:uppercase;margin:0 2px 9px;">Model</div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <sc-for list="{{ models }}" as="m" hint-placeholder-count="3">
+              <button onClick="{{ m.onSelect }}" style="display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid {{ m.border }};border-radius:13px;padding:13px 14px;cursor:pointer;text-align:left;">
+                <span style="width:20px;height:20px;border-radius:50%;border:2px solid {{ m.dot }};display:flex;align-items:center;justify-content:center;"><sc-if value="{{ m.selected }}" hint-placeholder-val="{{ false }}"><span style="width:9px;height:9px;border-radius:50%;background:var(--brand);"></span></sc-if></span>
+                <span style="flex:1;font-size:14.5px;font-weight:600;color:var(--text);">{{ m.name }}</span>
+                <span style="font-size:12px;color:var(--muted);">{{ m.size }}</span>
+              </button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--faint);letter-spacing:.12em;text-transform:uppercase;margin:0 2px 9px;"><span>Context size</span><span style="color:var(--brandsoft);">{{ ctxLabel }}</span></div>
+          <div onPointerDown="{{ onCtxTrack }}" onPointerMove="{{ onCtxTrack }}" style="height:34px;display:flex;align-items:center;cursor:pointer;touch-action:none;">
+            <div style="position:relative;width:100%;height:7px;background:#171320;border-radius:20px;">
+              <div style="position:absolute;left:0;top:0;height:100%;width:{{ ctxFill }};background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;"></div>
+              <div style="position:absolute;top:50%;left:{{ ctxFill }};transform:translate(-50%,-50%);width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 3px 8px -2px #000;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;">
+          <div style="font-size:15px;font-weight:700;margin-bottom:3px;">Pair a phone</div>
+          <div style="font-size:12.5px;color:var(--muted);line-height:1.5;">Open this address in your phone's browser on the same Wi-Fi, then enter the code.</div>
+          <div style="display:flex;gap:10px;margin-top:14px;">
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:11px 13px;"><div style="font-size:10.5px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Address</div><div style="font-size:15px;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums;">{{ connAddr }}</div></div>
+            <div style="background:#171320;border:1px solid var(--line);border-radius:12px;padding:11px 13px;text-align:center;"><div style="font-size:10.5px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Code</div><div style="font-size:15px;font-weight:750;margin-top:3px;color:var(--brandsoft);letter-spacing:.1em;">{{ connCode }}</div></div>
+          </div>
+        </div>
+
+        <button onClick="{{ lock }}" style="background:#221722;border:1px solid #4a2f3a;border-radius:14px;padding:14px;color:#e6a9b4;font-size:14.5px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          Lock vault
+        </button>
+      </div>
+    </sc-if>
+
+    <!-- CAMPAIGN HOME -->
+    <sc-if value="{{ isCampaign }}" hint-placeholder-val="{{ false }}">
+      <div style="position:absolute;inset:0;overflow-y:auto;padding:16px 16px 20px;">
+        <sc-if value="{{ hasResume }}" hint-placeholder-val="{{ false }}">
+          <div onClick="{{ onResumeLast }}" style="background:linear-gradient(160deg,#2a2140,#1b1630);border:1px solid #6b4bd6;border-radius:16px;padding:15px;cursor:pointer;margin-bottom:14px;box-shadow:0 12px 30px -16px #6b4bd6;">
+            <div style="font-size:10.5px;color:var(--brandsoft);letter-spacing:.12em;text-transform:uppercase;">Pick up where you left off</div>
+            <div style="display:flex;align-items:center;gap:12px;margin-top:9px;">
+              <div style="display:flex;">
+                <sc-for list="{{ resumeAvatars }}" as="a" hint-placeholder-count="2">
+                  <div style="width:34px;height:34px;border-radius:10px;background:{{ a.tint }};border:1.5px solid {{ a.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;color:{{ a.color }};margin-left:-7px;">{{ a.initial }}</div>
+                </sc-for>
+              </div>
+              <div style="flex:1;min-width:0;"><div style="font-size:16px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ resumeTitle }}</div><div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ resumeMeta }}</div></div>
+              <span style="flex:0 0 auto;background:linear-gradient(180deg,#a888ff,#8a63f0);color:#fff;font-size:13px;font-weight:700;border-radius:11px;padding:9px 14px;">Continue ›</span>
+            </div>
+          </div>
+        </sc-if>
+
+        <button onClick="{{ openCampaign }}" style="width:100%;display:flex;align-items:center;gap:13px;background:linear-gradient(160deg,#2a1f45,#1c1630);border:1px solid #4a3d6b;border-radius:16px;padding:16px;cursor:pointer;color:var(--text);text-align:left;margin-bottom:16px;box-shadow:0 12px 30px -18px #6b4bd6;">
+          <div style="flex:0 0 auto;width:46px;height:46px;border-radius:14px;background:#2b2340;border:1px solid #4a3d6b;display:flex;align-items:center;justify-content:center;">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#b79cff" stroke-width="1.6" stroke-linejoin="round"><path d="M12 2.5l8 4.6v9.8L12 21.5 4 16.9V7.1z"/><path d="M12 2.5v9.5M12 12l8-4.9M12 12l-8-4.9M12 12v9.5"/></svg>
+          </div>
+          <div style="flex:1;"><div style="font-size:16px;font-weight:700;">Start a new campaign</div><div style="font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.4;">Pick a world &amp; party — dice, danger, and a boss await.</div></div>
+          <span style="font-size:22px;color:var(--brandsoft);">›</span>
+        </button>
+
+        <sc-if value="{{ hasCampaigns }}" hint-placeholder-val="{{ true }}">
+          <div>
+            <div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;margin:2px 2px 11px;">Your campaigns</div>
+            <div style="display:flex;flex-direction:column;gap:12px;">
+              <sc-for list="{{ campaignCards }}" as="c" hint-placeholder-count="2">
+                <div onClick="{{ c.onResume }}" style="background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:15px;cursor:pointer;">
+                  <div style="display:flex;align-items:flex-start;gap:12px;">
+                    <div style="flex:1;min-width:0;">
+                      <div style="font-size:16.5px;font-weight:750;letter-spacing:-.2px;">{{ c.title }}</div>
+                      <div style="font-size:12.5px;color:var(--muted);margin-top:3px;">{{ c.worldName }} · {{ c.difficulty }}</div>
+                    </div>
+                    <div style="flex:0 0 auto;font-size:10.5px;font-weight:700;letter-spacing:.04em;color:{{ c.statusColor }};background:#171320;border:1px solid var(--line);border-radius:20px;padding:4px 10px;">{{ c.statusLabel }}</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;margin-top:14px;">
+                    <div style="display:flex;">
+                      <sc-for list="{{ c.avatars }}" as="a" hint-placeholder-count="2">
+                        <div style="width:30px;height:30px;border-radius:9px;background:{{ a.tint }};border:1.5px solid {{ a.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;color:{{ a.color }};margin-left:-7px;">{{ a.initial }}</div>
+                      </sc-for>
+                    </div>
+                    <div style="flex:1;">
+                      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:5px;"><span>{{ c.progressLabel }}</span></div>
+                      <div style="height:6px;background:#171320;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ c.pct }};background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;"></div></div>
+                    </div>
+                    <span style="font-size:13px;font-weight:650;color:var(--brandsoft);">Resume ›</span>
+                  </div>
+                </div>
+              </sc-for>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </sc-if>
+  </div>
+
+  <!-- ===================== BOTTOM TAB BAR ===================== -->
+  <div style="flex:0 0 auto;display:flex;background:linear-gradient(180deg,#191521,#141019);border-top:1px solid var(--line);padding:8px 6px calc(8px + env(safe-area-inset-bottom,0px));z-index:6;">
+    <button onClick="{{ goChat }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabChat }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.3 7.3L4 20.5l1.3-4.8A8 8 0 1 1 21 12Z"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Chat</span>
+    </button>
+    <button onClick="{{ goWorlds }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabWorlds }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 2.5 15 0 18M12 3c-2.5 2.5-2.5 15 0 18"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Worlds</span>
+    </button>
+    <button onClick="{{ goChars }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabChars }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="9" cy="8" r="3.3"/><path d="M3.5 20a5.5 5.5 0 0 1 11 0"/><path d="M16 5.5a3 3 0 0 1 0 5.6M17 20a5.5 5.5 0 0 0-3-4.9"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Characters</span>
+    </button>
+    <button onClick="{{ goCampaign }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabCampaign }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 2.5l8 4.6v9.8L12 21.5 4 16.9V7.1z"/><path d="M12 2.5v9.5M12 12l8-4.9M12 12l-8-4.9M12 12v9.5"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Campaign</span>
+    </button>
+    <button onClick="{{ goLore }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabLore }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5Z"/><path d="M4 20.5A2.5 2.5 0 0 1 6.5 18H20"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Lore</span>
+    </button>
+    <button onClick="{{ goSettings }}" style="flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:5px 0;color:{{ tabSettings }};">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
+      <span style="font-size:10.5px;font-weight:600;">Settings</span>
+    </button>
+  </div>
+
+  <!-- ===================== SCRIM ===================== -->
+  <sc-if value="{{ overlayOpen }}" hint-placeholder-val="{{ false }}">
+    <div onClick="{{ closeOverlay }}" style="position:absolute;inset:0;background:#0a0812cc;z-index:20;animation:lkFade .2s ease;"></div>
+  </sc-if>
+
+  <!-- ===================== CHAT ACTIONS SHEET ===================== -->
+  <sc-if value="{{ sheetChatMenu }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:0;right:0;bottom:0;z-index:30;background:var(--panel);border-top:1px solid var(--line);border-radius:22px 22px 0 0;padding:10px 12px calc(16px + env(safe-area-inset-bottom,0px));animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="width:38px;height:4px;background:var(--line);border-radius:20px;margin:2px auto 12px;"></div>
+      <div style="font-size:13px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;padding:0 6px 6px;">This conversation</div>
+      <sc-for list="{{ chatActions }}" as="a" hint-placeholder-count="3">
+        <button onClick="{{ a.onClick }}" style="width:100%;display:flex;align-items:center;gap:13px;background:none;border:none;padding:14px 8px;color:{{ a.color }};font-size:15.5px;cursor:pointer;text-align:left;border-radius:12px;">{{ a.icon }}<span style="font-weight:550;">{{ a.label }}</span></button>
+      </sc-for>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CONVERSATIONS SHEET ===================== -->
+  <sc-if value="{{ sheetConversations }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:0;right:0;bottom:0;top:70px;z-index:30;background:var(--panel);border-top:1px solid var(--line);border-radius:22px 22px 0 0;display:flex;flex-direction:column;animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;">
+        <div style="font-size:17px;font-weight:700;">Conversations</div>
+        <button onClick="{{ closeOverlay }}" style="width:32px;height:32px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:16px;">×</button>
+      </div>
+      <div style="flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:9px;">
+        <button onClick="{{ newConversation }}" style="display:flex;align-items:center;gap:11px;background:linear-gradient(180deg,#211a33,#1b1528);border:1px dashed #4a3f6b;border-radius:13px;padding:13px;color:var(--brandsoft);font-size:14.5px;font-weight:600;cursor:pointer;"><span style="font-size:18px;line-height:0;">＋</span>New conversation</button>
+        <sc-for list="{{ conversations }}" as="c" hint-placeholder-count="3">
+          <div style="display:flex;align-items:center;gap:11px;background:{{ c.bg }};border:1px solid {{ c.border }};border-radius:13px;padding:13px;">
+            <div onClick="{{ c.onOpen }}" style="flex:1;min-width:0;cursor:pointer;">
+              <div style="font-size:14.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ c.title }}</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ c.meta }}</div>
+            </div>
+            <button onClick="{{ c.onDelete }}" style="flex:0 0 auto;width:32px;height:32px;border-radius:9px;background:#00000030;border:1px solid var(--line);color:var(--faint);cursor:pointer;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/></svg>
+            </button>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CHARACTER ACTIONS SHEET ===================== -->
+  <sc-if value="{{ sheetCharMenu }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:0;right:0;bottom:0;z-index:30;background:var(--panel);border-top:1px solid var(--line);border-radius:22px 22px 0 0;padding:10px 12px calc(16px + env(safe-area-inset-bottom,0px));animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="width:38px;height:4px;background:var(--line);border-radius:20px;margin:2px auto 12px;"></div>
+      <div style="font-size:13px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;padding:0 6px 6px;">{{ menuCharName }}</div>
+      <sc-for list="{{ charMenuActions }}" as="a" hint-placeholder-count="3">
+        <button onClick="{{ a.onClick }}" style="width:100%;display:flex;align-items:center;gap:13px;background:none;border:none;padding:14px 8px;color:{{ a.color }};font-size:15.5px;cursor:pointer;text-align:left;border-radius:12px;">{{ a.icon }}<span style="font-weight:550;">{{ a.label }}</span></button>
+      </sc-for>
+    </div>
+  </sc-if>
+
+  <!-- ===================== MEMORY SHEET ===================== -->
+  <sc-if value="{{ sheetMemory }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:0;right:0;bottom:0;top:70px;z-index:30;background:var(--panel);border-top:1px solid var(--line);border-radius:22px 22px 0 0;display:flex;flex-direction:column;animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;">
+        <div><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">Memory</div><div style="font-size:17px;font-weight:700;">{{ menuCharName }}</div></div>
+        <button onClick="{{ closeOverlay }}" style="width:32px;height:32px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:16px;">×</button>
+      </div>
+      <div style="flex:1;overflow-y:auto;padding:16px;">
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin-bottom:12px;">What {{ menuCharName }} remembers about you across every conversation. Edit freely.</div>
+        <textarea value="{{ memoryText }}" onInput="{{ onMemory }}" style="width:100%;height:calc(100% - 46px);min-height:220px;background:#171320;border:1px solid var(--line);border-radius:14px;padding:14px;font-size:14.5px;line-height:1.65;outline:none;color:#e2dcef;"></textarea>
+      </div>
+      <div style="flex:0 0 auto;padding:12px 16px calc(16px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);display:flex;gap:10px;">
+        <button onClick="{{ clearMemory }}" style="background:#221722;border:1px solid #4a2f3a;border-radius:12px;padding:13px 18px;color:#e6a9b4;font-size:14px;font-weight:600;cursor:pointer;">Clear</button>
+        <button onClick="{{ saveMemory }}" style="flex:1;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:12px;padding:13px;color:#fff;font-size:14.5px;font-weight:650;cursor:pointer;">Save memory</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== IMPORT SHEET ===================== -->
+  <sc-if value="{{ sheetImport }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:0;right:0;bottom:0;top:70px;z-index:30;background:var(--panel);border-top:1px solid var(--line);border-radius:22px 22px 0 0;display:flex;flex-direction:column;animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;">
+        <div style="font-size:17px;font-weight:700;">Import lore</div>
+        <button onClick="{{ closeOverlay }}" style="width:32px;height:32px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:16px;">×</button>
+      </div>
+      <div style="flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:11px;">
+        <div>
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Add to world</label>
+          <div style="display:flex;flex-wrap:wrap;gap:7px;margin-top:8px;">
+            <sc-for list="{{ impWorldChips }}" as="w" hint-placeholder-count="3">
+              <button onClick="{{ w.onClick }}" style="background:{{ w.bg }};border:1px solid {{ w.border }};border-radius:20px;padding:8px 14px;font-size:13.5px;font-weight:600;color:{{ w.color }};cursor:pointer;">{{ w.name }}</button>
+            </sc-for>
+          </div>
+        </div>
+        <div style="height:1px;background:var(--line);margin:3px 0;"></div>
+        <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Source</label>
+        <div style="display:flex;gap:9px;">
+          <button onClick="{{ pickPaste }}" style="flex:1;background:{{ impPasteBg }};border:1px solid {{ impPasteBorder }};border-radius:12px;padding:11px;font-size:13.5px;font-weight:600;color:var(--text);cursor:pointer;">📋 Paste</button>
+          <button onClick="{{ pickFile }}" style="flex:1;background:{{ impFileBg }};border:1px solid {{ impFileBorder }};border-radius:12px;padding:11px;font-size:13.5px;font-weight:600;color:var(--text);cursor:pointer;">📄 File</button>
+          <button onClick="{{ pickYt }}" style="flex:1;background:{{ impYtBg }};border:1px solid {{ impYtBorder }};border-radius:12px;padding:11px;font-size:13.5px;font-weight:600;color:var(--text);cursor:pointer;">▶️ YouTube</button>
+          <button onClick="{{ pickAudio }}" style="flex:1;background:{{ impAudioBg }};border:1px solid {{ impAudioBorder }};border-radius:12px;padding:11px;font-size:13.5px;font-weight:600;color:var(--text);cursor:pointer;">🎧 Audio</button>
+        </div>
+        <input placeholder="Title" value="{{ impTitle }}" onInput="{{ onImpTitle }}" style="background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14.5px;outline:none;"/>
+        <textarea placeholder="{{ impHint }}" value="{{ impBody }}" onInput="{{ onImpBody }}" style="width:100%;height:180px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14px;line-height:1.55;outline:none;color:#e2dcef;"></textarea>
+        <sc-if value="{{ transcribing }}" hint-placeholder-val="{{ false }}">
+          <div><div style="display:flex;justify-content:space-between;font-size:12px;color:var(--brandsoft);margin-bottom:6px;"><span>Transcribing…</span><span>{{ transPct }}%</span></div><div style="height:7px;background:#171320;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ transPct }}%;background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;transition:width .3s;"></div></div></div>
+        </sc-if>
+      </div>
+      <div style="flex:0 0 auto;padding:12px 16px calc(16px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);">
+        <button onClick="{{ doImport }}" style="width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:12px;padding:14px;color:#fff;font-size:15px;font-weight:650;cursor:pointer;">{{ importBtnLabel }}</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CHARACTER SHEET (create / edit) ===================== -->
+  <sc-if value="{{ sheetCharacter }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:40;background:var(--bg);display:flex;flex-direction:column;animation:lkSheetUp .3s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#1a1626,#171320);">
+        <button onClick="{{ closeOverlay }}" style="width:36px;height:36px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div style="flex:1;"><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">Character sheet</div><div style="font-size:18px;font-weight:750;">{{ sheetTitle }}</div></div>
+        <button onClick="{{ saveCharacter }}" style="background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:9px 16px;color:#fff;font-size:14px;font-weight:650;cursor:pointer;box-shadow:0 8px 20px -10px #7c56e6;">Save</button>
+      </div>
+
+      <div style="flex:1;overflow-y:auto;padding:16px 16px 24px;">
+        <!-- identity -->
+        <div style="display:flex;gap:13px;align-items:center;">
+          <div style="flex:0 0 auto;width:62px;height:62px;border-radius:19px;background:{{ formTint }};border:2px solid {{ formColor }};display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:750;color:{{ formColor }};">{{ formInitial }}</div>
+          <div style="flex:1;">
+            <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Name</label>
+            <input placeholder="Name" value="{{ formName }}" onInput="{{ onFormName }}" style="margin-top:5px;width:100%;background:#171320;border:1px solid var(--line);border-radius:12px;padding:12px 13px;font-size:16px;font-weight:600;outline:none;"/>
+          </div>
+        </div>
+
+        <!-- world + gender -->
+        <div style="margin-top:16px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">World</label>
+          <div style="display:flex;flex-wrap:wrap;gap:7px;margin-top:7px;">
+            <sc-for list="{{ formWorlds }}" as="w" hint-placeholder-count="3">
+              <button onClick="{{ w.onClick }}" style="background:{{ w.bg }};border:1px solid {{ w.border }};border-radius:20px;padding:8px 14px;font-size:13.5px;font-weight:600;color:{{ w.color }};cursor:pointer;">{{ w.name }}</button>
+            </sc-for>
+          </div>
+        </div>
+        <div style="margin-top:16px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Gender</label>
+          <div style="display:flex;gap:7px;margin-top:7px;">
+            <sc-for list="{{ formGenders }}" as="g" hint-placeholder-count="3">
+              <button onClick="{{ g.onClick }}" style="flex:1;background:{{ g.bg }};border:1px solid {{ g.border }};border-radius:12px;padding:11px;font-size:14px;font-weight:600;color:{{ g.color }};cursor:pointer;">{{ g.label }}</button>
+            </sc-for>
+          </div>
+          <sc-if value="{{ showGenderOther }}" hint-placeholder-val="{{ false }}">
+            <input placeholder="Describe their gender" value="{{ formGenderOther }}" onInput="{{ onFormGenderOther }}" style="margin-top:8px;width:100%;background:#171320;border:1px solid var(--line);border-radius:12px;padding:12px 13px;font-size:14.5px;outline:none;color:#e2dcef;"/>
+          </sc-if>
+        </div>
+
+        <!-- voice -->
+        <div style="margin-top:16px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Voice</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+            <sc-for list="{{ formVoiceList }}" as="v" hint-placeholder-count="6">
+              <button onClick="{{ v.onClick }}" style="display:flex;align-items:center;gap:10px;background:{{ v.bg }};border:1px solid {{ v.border }};border-radius:12px;padding:11px 12px;cursor:pointer;text-align:left;">
+                <span style="flex:0 0 auto;width:18px;height:18px;border-radius:50%;border:2px solid {{ v.dotBorder }};display:flex;align-items:center;justify-content:center;"><sc-if value="{{ v.dotOn }}" hint-placeholder-val="{{ false }}"><span style="width:8px;height:8px;border-radius:50%;background:var(--brand);"></span></sc-if></span>
+                <span style="min-width:0;"><span style="display:block;font-size:14px;font-weight:650;color:{{ v.nameColor }};">{{ v.name }}</span><span style="display:block;font-size:11.5px;color:var(--muted);">{{ v.desc }}</span></span>
+              </button>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- personality chart -->
+        <div style="margin-top:22px;background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:18px;padding:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+            <div style="font-size:15px;font-weight:700;">Personality chart</div>
+            <button onClick="{{ resetTraits }}" style="background:none;border:none;color:var(--faint);font-size:12.5px;cursor:pointer;">Reset</button>
+          </div>
+          <div style="background:#171320;border:1px solid #33304a;border-radius:12px;padding:12px 13px;margin:8px 0 16px;">
+            <div style="font-size:11px;color:var(--brandsoft);letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px;">Reads as</div>
+            <div style="font-size:14.5px;line-height:1.55;color:#e9e4f4;font-style:italic;">{{ personaPreview }}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:15px;">
+            <sc-for list="{{ traitRows }}" as="t" hint-placeholder-count="6">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:7px;"><span style="color:{{ t.lowColor }};">{{ t.low }}</span><span style="color:{{ t.highColor }};">{{ t.high }}</span></div>
+                <div onPointerDown="{{ t.onTrack }}" onPointerMove="{{ t.onTrack }}" style="height:22px;display:flex;align-items:center;cursor:pointer;touch-action:none;">
+                  <div style="position:relative;width:100%;height:6px;background:#100d18;border-radius:20px;">
+                    <div style="position:absolute;left:0;top:0;height:100%;width:{{ t.fill }};background:linear-gradient(90deg,#6f56b8,#b79cff);border-radius:20px;"></div>
+                    <div style="position:absolute;top:50%;left:{{ t.fill }};transform:translate(-50%,-50%);width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 7px -1px #000,0 0 0 4px #9d7bff22;"></div>
+                  </div>
+                </div>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- background -->
+        <div style="margin-top:18px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Background &amp; persona <span style="text-transform:none;letter-spacing:0;">(optional)</span></label>
+          <textarea placeholder="Who are they? Their history, voice, quirks…" value="{{ formPersona }}" onInput="{{ onFormPersona }}" style="margin-top:7px;width:100%;height:110px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14.5px;line-height:1.55;outline:none;color:#e2dcef;"></textarea>
+        </div>
+
+        <!-- rules -->
+        <div style="margin-top:16px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Behavior rules</label>
+          <textarea value="{{ formRules }}" onInput="{{ onFormRules }}" style="margin-top:7px;width:100%;height:90px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14px;line-height:1.55;outline:none;color:#e2dcef;"></textarea>
+        </div>
+
+        <!-- default template -->
+        <label style="margin-top:16px;display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;cursor:pointer;">
+          <button onClick="{{ toggleDefault }}" style="flex:0 0 auto;width:44px;height:26px;border-radius:20px;border:none;background:{{ defaultToggleBg }};cursor:pointer;position:relative;transition:background .2s;"><span style="position:absolute;top:3px;left:{{ defaultToggleX }};width:20px;height:20px;border-radius:50%;background:#fff;transition:left .2s;"></span></button>
+          <span style="flex:1;"><span style="font-size:14.5px;font-weight:600;display:block;">Default template</span><span style="font-size:12.5px;color:var(--muted);">Use this persona &amp; rules for new characters.</span></span>
+        </label>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CAMPAIGN SETUP ===================== -->
+  <sc-if value="{{ sheetCampSetup }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:40;background:var(--bg);display:flex;flex-direction:column;animation:lkSheetUp .3s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#1a1626,#171320);">
+        <button onClick="{{ closeCampaign }}" style="width:36px;height:36px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div style="flex:1;"><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">New campaign</div><div style="font-size:18px;font-weight:750;">Assemble the party</div></div>
+      </div>
+
+      <div style="flex:1;overflow-y:auto;padding:16px 16px 24px;">
+        <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">World</label>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+          <sc-for list="{{ csWorldChips }}" as="w" hint-placeholder-count="3">
+            <button onClick="{{ w.onClick }}" style="display:flex;align-items:center;gap:7px;background:{{ w.bg }};border:1px solid {{ w.border }};border-radius:20px;padding:8px 14px;font-size:13.5px;font-weight:600;color:{{ w.color }};cursor:pointer;"><span style="font-size:15px;">{{ w.glyph }}</span>{{ w.name }}</button>
+          </sc-for>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:20px 2px 8px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Party</label>
+          <span style="font-size:12px;color:var(--brandsoft);font-weight:600;">{{ csPartyCount }} chosen</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:9px;">
+          <sc-for list="{{ csCharList }}" as="c" hint-placeholder-count="3">
+            <div onClick="{{ c.onToggle }}" style="display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid {{ c.border }};border-radius:14px;padding:12px;cursor:pointer;transition:all .15s;">
+              <div style="flex:0 0 auto;width:22px;height:22px;border-radius:6px;border:2px solid {{ c.chkBorder }};background:{{ c.chkBg }};display:flex;align-items:center;justify-content:center;">
+                <sc-if value="{{ c.selected }}" hint-placeholder-val="{{ false }}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+              </div>
+              <div style="flex:0 0 auto;width:42px;height:42px;border-radius:12px;background:{{ c.tint }};border:2px solid {{ c.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:{{ c.color }};">{{ c.initial }}</div>
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span style="font-size:15px;font-weight:700;">{{ c.name }}</span>
+                  <span style="display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:700;letter-spacing:.03em;color:{{ c.readyColor }};background:{{ c.readyBg }};border:1px solid {{ c.readyBorder }};border-radius:20px;padding:2px 8px;"><span style="width:5px;height:5px;border-radius:50%;background:{{ c.readyColor }};"></span>{{ c.readyLabel }}</span>
+                </div>
+                <div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ c.statLine }} · {{ c.topLine }}</div>
+              </div>
+              <button onClick="{{ c.onStats }}" title="Game stats" style="flex:0 0 auto;position:relative;display:flex;align-items:center;gap:5px;background:#171320;border:1px solid var(--line);border-radius:10px;padding:8px 10px;color:var(--brandsoft);font-size:12px;font-weight:650;cursor:pointer;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h11M4 12h7M4 18h13"/><circle cx="18" cy="6" r="2"/><circle cx="14" cy="12" r="2"/><circle cx="20" cy="18" r="2"/></svg>Stats
+                <sc-if value="{{ c.customized }}" hint-placeholder-val="{{ false }}"><span style="position:absolute;top:-4px;right:-4px;width:9px;height:9px;border-radius:50%;background:#7ee0a6;border:1.5px solid #171320;"></span></sc-if>
+              </button>
+            </div>
+          </sc-for>
+        </div>
+
+        <label style="display:block;margin:20px 2px 8px;font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Difficulty</label>
+        <div style="display:flex;gap:8px;">
+          <sc-for list="{{ csDiffChips }}" as="d" hint-placeholder-count="3">
+            <button onClick="{{ d.onClick }}" style="flex:1;background:{{ d.bg }};border:1px solid {{ d.border }};border-radius:12px;padding:12px;font-size:14px;font-weight:600;color:{{ d.color }};cursor:pointer;">{{ d.label }}</button>
+          </sc-for>
+        </div>
+        <div style="font-size:12px;color:var(--faint);margin-top:10px;line-height:1.5;">Difficulty tunes the check DCs and enemy hit points. Your party's stats are derived from each character's personality chart.</div>
+
+        <label style="display:block;margin:20px 2px 8px;font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Campaign rules <span style="text-transform:none;letter-spacing:0;">(optional)</span></label>
+        <div style="background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:14px;padding:13px;">
+          <div style="display:flex;align-items:center;gap:8px;"><span style="font-size:15px;">📜</span><div style="font-size:13px;font-weight:650;">House rules for this world</div></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.5;">Explain any special systems the campaign driver should honor — powers, factions, economies, taboos. It shapes the missions, checks, and enemies.</div>
+          <textarea placeholder="e.g. In Xanth, every character has one magic talent — from trivial to Magician-class. Each hero either picks a talent or rolls for one; strength of the talent sets a bonus die on related checks. No one can cross the Shield uninvited…" value="{{ csRules }}" onInput="{{ onCsRules }}" style="margin-top:11px;width:100%;height:130px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14px;line-height:1.55;outline:none;color:#e2dcef;"></textarea>
+        </div>
+
+        <label style="display:block;margin:20px 2px 8px;font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Quest premise <span style="text-transform:none;letter-spacing:0;">(optional)</span></label>
+        <div style="background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:14px;padding:13px;">
+          <div style="display:flex;align-items:center;gap:8px;"><span style="font-size:15px;">🎯</span><div style="font-size:13px;font-weight:650;">The adventure you want</div></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.5;">Sketch the mission and the campaign driver builds the arc — scenes, checks, foes, and boss — around it. Leave blank to have one invented from the world's lore.</div>
+          <textarea placeholder="e.g. The party is hired to recover a stolen talent-stone from a rival kingdom. Along the way they must win over a suspicious border village, out-riddle a guardian, and confront the sorcerer who took it — ideally without starting a war." value="{{ csBrief }}" onInput="{{ onCsBrief }}" style="margin-top:11px;width:100%;height:130px;background:#171320;border:1px solid var(--line);border-radius:12px;padding:13px;font-size:14px;line-height:1.55;outline:none;color:#e2dcef;"></textarea>
+        </div>
+
+        <sc-if value="{{ csGenerating }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:20px;"><div style="display:flex;justify-content:space-between;font-size:12px;color:var(--brandsoft);margin-bottom:6px;"><span>Forging your campaign…</span><span>{{ csGenPct }}%</span></div><div style="height:7px;background:#171320;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ csGenPct }}%;background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;transition:width .3s;"></div></div></div>
+        </sc-if>
+      </div>
+
+      <div style="flex:0 0 auto;padding:12px 16px calc(16px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line);">
+        <button onClick="{{ generateCampaign }}" style="width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:13px;padding:15px;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;box-shadow:0 10px 26px -12px #7c56e6;">Generate campaign</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CAMPAIGN PLAY ===================== -->
+  <sc-if value="{{ sheetCampPlay }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:45;background:radial-gradient(120% 60% at 50% 0%,#1b1430,#141220 60%);display:flex;flex-direction:column;animation:lkSheetUp .3s cubic-bezier(.2,.8,.2,1);">
+      <!-- header -->
+      <div style="flex:0 0 auto;padding:12px 14px 12px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#1a1626,#171320);">
+        <div style="display:flex;align-items:center;gap:11px;">
+          <button onClick="{{ closeCampaign }}" style="width:34px;height:34px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+          </button>
+          <div style="flex:1;min-width:0;"><div style="font-size:16px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ campTitle }}</div><div style="font-size:11.5px;color:var(--muted);">{{ campWorldName }} · {{ campDiff }}</div></div>
+          <sc-if value="{{ campHasRules }}" hint-placeholder-val="{{ false }}"><div title="{{ campRules }}" style="flex:0 0 auto;font-size:11px;color:#e0c06b;background:#2a2418;border:1px solid #4a3f28;border-radius:20px;padding:4px 9px;">📜 Rules</div></sc-if>
+          <button onClick="{{ saveCampaign }}" title="Save to archives" style="flex:0 0 auto;display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:7px 11px;color:var(--brandsoft);font-size:12.5px;font-weight:650;cursor:pointer;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5z"/><path d="M8 3v6h7V3M8 21v-7h8v7"/></svg>Save
+          </button>
+        </div>
+        <div style="display:flex;align-items:center;gap:9px;margin-top:11px;">
+          <span style="flex:0 0 auto;font-size:11px;color:var(--brandsoft);font-weight:650;">{{ campSceneLabel }}</span>
+          <div style="flex:1;height:5px;background:#171320;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ campPct }};background:linear-gradient(90deg,#8a63f0,#b79cff);border-radius:20px;transition:width .4s;"></div></div>
+        </div>
+      </div>
+
+      <!-- party HUD (action only) -->
+      <sc-if value="{{ campIsAction }}" hint-placeholder-val="{{ false }}">
+      <div style="flex:0 0 auto;padding:11px 12px;border-bottom:1px solid var(--line);background:#171320cc;">
+        <div style="font-size:10px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;margin:0 2px 8px;">{{ partyActHint }}</div>
+        <div style="display:flex;gap:9px;overflow-x:auto;">
+          <sc-for list="{{ campParty }}" as="p" hint-placeholder-count="2">
+            <div onClick="{{ p.onAct }}" style="flex:1;min-width:150px;background:{{ p.cardBg }};border:1px solid {{ p.cardBorder }};border-radius:13px;padding:10px 11px;cursor:pointer;opacity:{{ p.dim }};transition:all .15s;">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <div style="flex:0 0 auto;width:32px;height:32px;border-radius:10px;background:{{ p.tint }};border:1.5px solid {{ p.color }};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;color:{{ p.color }};">{{ p.initial }}</div>
+                <div style="flex:1;min-width:0;"><div style="font-size:13.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ p.name }}</div><div style="font-size:10.5px;color:var(--muted);">AC {{ p.ac }} · <span style="color:{{ p.hpColor }};font-weight:650;">{{ p.hp }}/{{ p.maxHP }}</span></div></div>
+                <sc-if value="{{ p.actable }}" hint-placeholder-val="{{ false }}"><span style="flex:0 0 auto;font-size:12px;font-weight:750;color:var(--brandsoft);background:#2b2340;border:1px solid #4a3d6b;border-radius:8px;padding:3px 7px;">{{ p.actLabel }}</span></sc-if>
+                <button onClick="{{ p.onSheet }}" title="Character sheet" style="flex:0 0 auto;position:relative;width:28px;height:28px;border-radius:9px;background:#171320;border:1px solid var(--line);color:var(--brandsoft);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 3h9l3 3v15H6z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
+                  <sc-if value="{{ p.hasPerks }}" hint-placeholder-val="{{ false }}"><span style="position:absolute;top:-5px;right:-5px;min-width:15px;height:15px;padding:0 3px;border-radius:8px;background:#6b4bd6;border:1.5px solid #171320;color:#fff;font-size:9px;font-weight:800;display:flex;align-items:center;justify-content:center;">{{ p.perkCount }}</span></sc-if>
+                </button>
+              </div>
+              <div style="height:5px;background:#100d18;border-radius:20px;overflow:hidden;margin-top:9px;"><div style="height:100%;width:{{ p.hpPct }};background:{{ p.hpColor }};border-radius:20px;transition:width .3s;"></div></div>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+      </sc-if>
+
+      <!-- story + interaction -->
+      <div style="flex:1;min-height:0;overflow-y:auto;padding:16px 15px 22px;">
+        <sc-if value="{{ campIsAction }}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;align-items:center;gap:10px;background:linear-gradient(180deg,#2a1f45,#1c1630);border:1px solid #4a3d6b;border-radius:13px;padding:11px 14px;margin-bottom:14px;">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#b79cff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 3.5 20 9 8 21H3v-5z"/><path d="M5 16 8 19M14.5 3.5 20.5 9.5"/></svg>
+            <div style="flex:1;"><div style="font-size:10px;color:var(--brandsoft);letter-spacing:.12em;text-transform:uppercase;">{{ encounterLabel }}</div><div style="font-size:14.5px;font-weight:700;">{{ encounterSub }}</div></div>
+            <span style="font-size:10.5px;color:var(--faint);letter-spacing:.06em;">ROLL TO RESOLVE</span>
+          </div>
+        </sc-if>
+        <sc-if value="{{ nodeCheckpoint }}" hint-placeholder-val="{{ false }}"><div style="display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700;letter-spacing:.08em;color:#7ee0a6;background:#16281f;border:1px solid #2c4a38;border-radius:20px;padding:4px 10px;margin-bottom:11px;"><span style="width:6px;height:6px;border-radius:50%;background:#7ee0a6;"></span>CHECKPOINT</div></sc-if>
+        <sc-if value="{{ nodeIsBoss }}" hint-placeholder-val="{{ false }}"><div style="display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700;letter-spacing:.08em;color:#e0a86b;background:#33291d;border:1px solid #5a4326;border-radius:20px;padding:4px 10px;margin-bottom:11px;">☠ BOSS</div></sc-if>
+
+        <div style="font-size:20px;font-weight:750;letter-spacing:-.3px;">{{ nodeTitle }}</div>
+        <div style="font-size:15.5px;line-height:1.68;color:#e2dcef;margin-top:10px;text-wrap:pretty;">{{ nodeProse }}</div>
+
+        <!-- SCENE choices -->
+        <sc-if value="{{ nodeIsScene }}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;flex-direction:column;gap:9px;margin-top:18px;">
+            <sc-for list="{{ sceneChoices }}" as="ch" hint-placeholder-count="1">
+              <button onClick="{{ ch.onClick }}" style="text-align:left;background:linear-gradient(180deg,#241c3a,#1b1528);border:1px solid #4a3d6b;border-radius:13px;padding:14px 15px;color:var(--text);font-size:15px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;">{{ ch.label }}<span style="color:var(--brandsoft);">›</span></button>
+            </sc-for>
+          </div>
+        </sc-if>
+
+        <!-- CHECK -->
+        <sc-if value="{{ nodeIsCheck }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:16px;background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:16px;padding:15px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div><div style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Skill check</div><div style="font-size:15px;font-weight:700;margin-top:2px;">{{ checkAction }}</div></div>
+              <div style="text-align:center;background:#171320;border:1px solid var(--line);border-radius:12px;padding:8px 12px;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;">{{ checkAbility }}</div><div style="font-size:17px;font-weight:800;color:var(--brandsoft);">DC {{ checkDC }}</div></div>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- COMBAT enemy -->
+        <sc-if value="{{ nodeIsCombat }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:16px;background:linear-gradient(180deg,#2a1a1e,#1e1420);border:1px solid #4d2f3b;border-radius:16px;padding:15px;">
+            <div style="display:flex;align-items:center;gap:12px;">
+              <div style="flex:0 0 auto;width:48px;height:48px;border-radius:14px;background:#3a2028;border:1px solid #5a2f3b;display:flex;align-items:center;justify-content:center;font-size:26px;">{{ enemyGlyph }}</div>
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:16px;font-weight:750;">{{ enemyName }}</span><span style="font-size:11px;color:#e6a9b4;">AC {{ enemyAC }}</span></div>
+                <div style="display:flex;align-items:center;gap:8px;margin-top:8px;"><div style="flex:1;height:9px;background:#100d18;border-radius:20px;overflow:hidden;"><div style="height:100%;width:{{ enemyHPpct }};background:linear-gradient(90deg,#c0453f,#e0796b);border-radius:20px;transition:width .35s;"></div></div><span style="font-size:11.5px;font-weight:650;color:#e6a9b4;font-variant-numeric:tabular-nums;">{{ enemyHP }}/{{ enemyMaxHP }}</span></div>
+              </div>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- DICE -->
+        <sc-if value="{{ diceVisible }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:16px;display:flex;flex-direction:column;align-items:center;">
+            <div style="position:relative;width:98px;height:98px;filter:drop-shadow(0 12px 22px #6b4bd680);">
+              <svg viewBox="0 0 100 100" width="98" height="98" style="display:block;animation:{{ dieSpin }};transform-origin:50% 50%;">
+                <defs><linearGradient id="d20g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b79cff"/><stop offset="1" stop-color="#6b4bd6"/></linearGradient></defs>
+                <polygon points="50,3 92,26 92,74 50,97 8,74 8,26" fill="url(#d20g)" stroke="#d9c9ff" stroke-width="2.5" stroke-linejoin="round"/>
+                <polygon points="50,25 27,66 73,66" fill="#5b3fc0" stroke="#d9c9ff" stroke-width="1.5" stroke-linejoin="round"/>
+                <g stroke="#d9c9ff" stroke-width="1.1" opacity="0.5" stroke-linecap="round">
+                  <line x1="50" y1="25" x2="50" y2="3"/><line x1="50" y1="25" x2="92" y2="26"/><line x1="50" y1="25" x2="8" y2="26"/>
+                  <line x1="27" y1="66" x2="8" y2="74"/><line x1="27" y1="66" x2="8" y2="26"/><line x1="27" y1="66" x2="50" y2="97"/>
+                  <line x1="73" y1="66" x2="92" y2="74"/><line x1="73" y1="66" x2="92" y2="26"/><line x1="73" y1="66" x2="50" y2="97"/>
+                </g>
+              </svg>
+              <div style="position:absolute;left:0;right:0;top:0;bottom:0;display:flex;align-items:center;justify-content:center;padding-top:9px;"><span style="font-size:25px;font-weight:800;color:#fff;text-shadow:0 2px 5px #0008;font-variant-numeric:tabular-nums;">{{ dieFace }}</span></div>
+            </div>
+            <div style="font-size:10.5px;color:var(--faint);letter-spacing:.14em;text-transform:uppercase;margin-top:9px;">d20</div>
+            <sc-if value="{{ hasRoll }}" hint-placeholder-val="{{ false }}">
+              <div style="text-align:center;margin-top:8px;animation:lkPop .3s ease;"><div style="font-size:17px;font-weight:800;color:{{ rollColor }};">{{ rollText }}</div><div style="font-size:12px;color:var(--muted);margin-top:2px;">{{ rollSub }}</div></div>
+            </sc-if>
+          </div>
+        </sc-if>
+
+        <!-- CHECK outcome -->
+        <sc-if value="{{ checkResolved }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:14px;background:{{ checkOutcomeBg }};border:1px solid {{ checkOutcomeBorder }};border-radius:13px;padding:13px 14px;font-size:14.5px;line-height:1.55;color:{{ checkOutcomeColor }};animation:lkRise .3s ease;">{{ checkOutcomeText }}</div>
+        </sc-if>
+
+        <!-- COMBAT victory -->
+        <sc-if value="{{ combatDone }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:14px;background:#16281f;border:1px solid #2c4a38;border-radius:13px;padding:13px 14px;font-size:14.5px;font-weight:600;color:#7ee0a6;animation:lkRise .3s ease;">{{ enemyDefeatedName }} is defeated. The way is clear.</div>
+        </sc-if>
+
+        <!-- CONTINUE -->
+        <sc-if value="{{ showContinue }}" hint-placeholder-val="{{ false }}">
+          <button onClick="{{ onContinue }}" style="margin-top:16px;width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:13px;padding:14px;color:#fff;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 10px 26px -14px #7c56e6;">{{ continueLabel }} ›</button>
+        </sc-if>
+
+        <!-- EPILOGUE -->
+        <sc-if value="{{ nodeIsEpilogue }}" hint-placeholder-val="{{ false }}">
+          <button onClick="{{ finishCampaign }}" style="margin-top:18px;width:100%;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:13px;padding:15px;color:#fff;font-size:15.5px;font-weight:750;cursor:pointer;box-shadow:0 10px 26px -12px #7c56e6;">🏆 Complete campaign</button>
+        </sc-if>
+
+        <!-- DEFEAT -->
+        <sc-if value="{{ allDown }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:16px;background:#2a1a1a;border:1px solid #4d2f31;border-radius:14px;padding:16px;text-align:center;">
+            <div style="font-size:16px;font-weight:750;color:#e6a9b4;">The party has fallen</div>
+            <div style="font-size:13px;color:var(--muted);margin-top:5px;line-height:1.5;">Every hero is down. Retreat, mend, and return stronger.</div>
+            <button onClick="{{ onRetreat }}" style="margin-top:13px;width:100%;background:#3a1e26;border:1px solid #5e2f3b;border-radius:12px;padding:13px;color:#f0a6b3;font-size:14.5px;font-weight:650;cursor:pointer;">Retreat</button>
+          </div>
+        </sc-if>
+
+        <!-- LOG -->
+        <sc-if value="{{ hasLog }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:20px;border-top:1px solid var(--line);padding-top:12px;">
+            <div style="font-size:10px;color:var(--faint);letter-spacing:.12em;text-transform:uppercase;margin-bottom:8px;">Roll log</div>
+            <div style="display:flex;flex-direction:column;gap:5px;">
+              <sc-for list="{{ campLog }}" as="l" hint-placeholder-count="2">
+                <div style="font-size:12px;color:var(--muted);line-height:1.4;font-variant-numeric:tabular-nums;">· {{ l.msg }}</div>
+              </sc-for>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== GAME STATS EDITOR (setup) ===================== -->
+  <sc-if value="{{ sheetCsStats }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:41;background:radial-gradient(120% 60% at 50% 0%,#1b1430,#141220 60%);display:flex;flex-direction:column;animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#1a1626,#171320);">
+        <button onClick="{{ closeCsStats }}" style="width:36px;height:36px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div style="flex:1;"><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">Game stats</div><div style="font-size:18px;font-weight:750;">{{ cstName }}</div></div>
+        <button onClick="{{ closeCsStats }}" style="background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:9px 16px;color:#fff;font-size:14px;font-weight:650;cursor:pointer;box-shadow:0 8px 20px -10px #7c56e6;">Save</button>
+      </div>
+
+      <div style="flex:1;overflow-y:auto;padding:16px 16px 24px;">
+        <div style="display:flex;gap:13px;align-items:center;">
+          <div style="flex:0 0 auto;width:56px;height:56px;border-radius:17px;background:{{ cstTint }};border:2px solid {{ cstColor }};display:flex;align-items:center;justify-content:center;font-size:23px;font-weight:750;color:{{ cstColor }};">{{ cstInitial }}</div>
+          <div style="flex:1;display:flex;gap:8px;">
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">HP</div><div style="font-size:16px;font-weight:800;color:#7ee0a6;">{{ cstHP }}</div></div>
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">AC</div><div style="font-size:16px;font-weight:800;">{{ cstAC }}</div></div>
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">Init</div><div style="font-size:16px;font-weight:800;">{{ cstInit }}</div></div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px;">
+          <span style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Ability scores</span>
+          <button onClick="{{ cstRollAll }}" style="display:flex;align-items:center;gap:7px;background:linear-gradient(180deg,#241c3a,#1b1528);border:1px solid #4a3d6b;border-radius:11px;padding:8px 13px;color:var(--brandsoft);font-size:13px;font-weight:650;cursor:pointer;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/><circle cx="16" cy="8" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="8" cy="16" r="1.4" fill="currentColor"/><circle cx="16" cy="16" r="1.4" fill="currentColor"/></svg>Roll all
+          </button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:9px;">
+          <sc-for list="{{ cstAbilities }}" as="a" hint-placeholder-count="6">
+            <div style="display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:10px 12px;">
+              <div style="flex:1;min-width:0;"><div style="font-size:14.5px;font-weight:700;">{{ a.name }}</div><div style="font-size:11.5px;color:var(--brandsoft);">mod {{ a.mod }}</div></div>
+              <button onClick="{{ a.onMinus }}" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:#171320;border:1px solid var(--line);color:var(--text);font-size:20px;line-height:1;cursor:pointer;">−</button>
+              <div style="flex:0 0 auto;min-width:38px;text-align:center;font-size:22px;font-weight:800;font-variant-numeric:tabular-nums;">{{ a.score }}</div>
+              <button onClick="{{ a.onPlus }}" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:#171320;border:1px solid var(--line);color:var(--text);font-size:20px;line-height:1;cursor:pointer;">+</button>
+              <button onClick="{{ a.onRoll }}" title="Roll 4d6" style="flex:0 0 auto;width:34px;height:34px;border-radius:10px;background:#2b2340;border:1px solid #4a3d6b;color:var(--brandsoft);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><circle cx="9" cy="9" r="1.3" fill="currentColor"/><circle cx="15" cy="15" r="1.3" fill="currentColor"/><circle cx="15" cy="9" r="1.3" fill="currentColor"/><circle cx="9" cy="15" r="1.3" fill="currentColor"/></svg>
+              </button>
+            </div>
+          </sc-for>
+        </div>
+
+        <div style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;margin:22px 2px 9px;">Powers &amp; abilities</div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.5;margin:0 2px 11px;">Type in any special powers this hero brings to the campaign — a magic talent, a signature move, a knack.</div>
+        <div style="display:flex;gap:9px;">
+          <input placeholder="e.g. Talent: turns water to wine" value="{{ cstDraft }}" onInput="{{ onCstDraft }}" style="flex:1;min-width:0;background:#171320;border:1px solid var(--line);border-radius:11px;padding:12px 13px;font-size:14px;outline:none;color:#e2dcef;"/>
+          <button onClick="{{ cstAddPower }}" style="flex:0 0 auto;background:#2b2340;border:1px solid #4a3d6b;border-radius:11px;padding:0 16px;color:var(--brandsoft);font-size:14px;font-weight:650;cursor:pointer;">Add</button>
+        </div>
+        <sc-if value="{{ cstHasPowers }}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;flex-direction:column;gap:7px;margin-top:11px;">
+            <sc-for list="{{ cstPowers }}" as="p" hint-placeholder-count="1">
+              <div style="display:flex;align-items:center;gap:10px;background:#171320;border:1px solid var(--line);border-radius:11px;padding:11px 12px;">
+                <span style="font-size:15px;">✦</span>
+                <span style="flex:1;min-width:0;font-size:13.5px;line-height:1.4;">{{ p.text }}</span>
+                <button onClick="{{ p.onRemove }}" style="flex:0 0 auto;width:26px;height:26px;border-radius:8px;background:#00000030;border:none;color:var(--faint);font-size:15px;cursor:pointer;">×</button>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== CAMPAIGN CHARACTER SHEET ===================== -->
+  <sc-if value="{{ sheetCampSheet }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:46;background:radial-gradient(120% 60% at 50% 0%,#1b1430,#141220 60%);display:flex;flex-direction:column;animation:lkSheetUp .28s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#1a1626,#171320);">
+        <button onClick="{{ closeCampSheet }}" style="width:36px;height:36px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div style="flex:1;"><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">Campaign sheet</div><div style="font-size:18px;font-weight:750;">{{ csName }}</div></div>
+      </div>
+
+      <div style="flex:1;overflow-y:auto;padding:16px 16px 24px;">
+        <!-- identity + vitals -->
+        <div style="display:flex;gap:13px;align-items:center;">
+          <div style="flex:0 0 auto;width:58px;height:58px;border-radius:17px;background:{{ csTint }};border:2px solid {{ csColor }};display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:750;color:{{ csColor }};">{{ csInitial }}</div>
+          <div style="flex:1;display:flex;gap:8px;">
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">HP</div><div style="font-size:16px;font-weight:800;color:#7ee0a6;">{{ csHP }}/{{ csMaxHP }}</div></div>
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">AC</div><div style="font-size:16px;font-weight:800;">{{ csAC }}</div></div>
+            <div style="flex:1;background:#171320;border:1px solid var(--line);border-radius:12px;padding:9px;text-align:center;"><div style="font-size:10px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;">Init</div><div style="font-size:16px;font-weight:800;">{{ csInit }}</div></div>
+          </div>
+        </div>
+
+        <div style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;margin:20px 2px 9px;">Abilities <span style="text-transform:none;letter-spacing:0;">· from personality</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+          <sc-for list="{{ csAbilities }}" as="a" hint-placeholder-count="6">
+            <div style="background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 8px;text-align:center;">
+              <div style="font-size:10.5px;color:var(--muted);letter-spacing:.03em;">{{ a.name }}</div>
+              <div style="font-size:22px;font-weight:800;margin-top:2px;">{{ a.score }}</div>
+              <div style="font-size:12px;font-weight:700;color:var(--brandsoft);">{{ a.mod }}</div>
+            </div>
+          </sc-for>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:22px 2px 9px;">
+          <span style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Special characteristics</span>
+          <span style="font-size:12px;color:var(--brandsoft);font-weight:600;">{{ csPerkCount }} active</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.5;margin:0 2px 12px;">Talents and edges that apply only inside this campaign. Tap to toggle, or edit and delete to make your own.</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <sc-for list="{{ csPerks }}" as="pk" hint-placeholder-count="4">
+            <div onClick="{{ pk.onToggle }}" style="display:flex;align-items:center;gap:11px;background:{{ pk.bg }};border:1px solid {{ pk.border }};border-radius:13px;padding:12px 13px;cursor:pointer;transition:all .15s;">
+              <div style="flex:0 0 auto;width:22px;height:22px;border-radius:6px;border:2px solid {{ pk.chkBorder }};background:{{ pk.chkBg }};display:flex;align-items:center;justify-content:center;">
+                <sc-if value="{{ pk.selected }}" hint-placeholder-val="{{ false }}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+              </div>
+              <div style="flex:1;min-width:0;"><div style="font-size:14.5px;font-weight:700;">{{ pk.name }}</div><div style="font-size:12px;color:var(--muted);margin-top:1px;">{{ pk.desc }}</div></div>
+              <button onClick="{{ pk.onEdit }}" title="Edit" style="flex:0 0 auto;width:30px;height:30px;border-radius:9px;background:#00000030;border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L18.5 9.5a2 2 0 0 0-3-3L5 17z"/></svg>
+              </button>
+              <button onClick="{{ pk.onDelete }}" title="Delete" style="flex:0 0 auto;width:30px;height:30px;border-radius:9px;background:#00000030;border:1px solid var(--line);color:#e0a6b0;cursor:pointer;display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/></svg>
+              </button>
+            </div>
+          </sc-for>
+        </div>
+        <sc-if value="{{ perkFormOpen }}" hint-placeholder-val="{{ false }}">
+          <div style="margin-top:10px;background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid #4a3d6b;border-radius:14px;padding:13px;">
+            <div style="font-size:12px;font-weight:700;color:var(--brandsoft);margin-bottom:9px;">{{ perkFormLabel }}</div>
+            <input placeholder="Name (e.g. Fire Talent)" value="{{ perkFormName }}" onInput="{{ onPerkName }}" style="width:100%;background:#171320;border:1px solid var(--line);border-radius:11px;padding:11px 12px;font-size:14px;outline:none;color:#e2dcef;"/>
+            <input placeholder="What it does" value="{{ perkFormDesc }}" onInput="{{ onPerkDesc }}" style="margin-top:8px;width:100%;background:#171320;border:1px solid var(--line);border-radius:11px;padding:11px 12px;font-size:14px;outline:none;color:#e2dcef;"/>
+            <div style="display:flex;gap:9px;margin-top:11px;">
+              <button onClick="{{ perkCancel }}" style="background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:10px 15px;color:var(--muted);font-size:13.5px;font-weight:600;cursor:pointer;">Cancel</button>
+              <button onClick="{{ perkSaveForm }}" style="flex:1;background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:10px;color:#fff;font-size:14px;font-weight:650;cursor:pointer;">{{ perkFormLabel }}</button>
+            </div>
+          </div>
+        </sc-if>
+        <sc-if value="{{ perkFormClosed }}" hint-placeholder-val="{{ true }}">
+          <button onClick="{{ perkOpenAdd }}" style="margin-top:10px;width:100%;display:flex;align-items:center;justify-content:center;gap:7px;background:#171320;border:1px dashed #4a3f6b;border-radius:13px;padding:13px;color:var(--brandsoft);font-size:14px;font-weight:650;cursor:pointer;"><span style="font-size:17px;line-height:0;">＋</span>Add a characteristic</button>
+        </sc-if>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== WORLD CREATION PAGE ===================== -->
+  <sc-if value="{{ sheetWorld }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;inset:0;z-index:40;background:var(--bg);display:flex;flex-direction:column;animation:lkSheetUp .3s cubic-bezier(.2,.8,.2,1);">
+      <div style="flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;background:linear-gradient(180deg,#1a1626,#171320);">
+        <button onClick="{{ closeOverlay }}" style="width:36px;height:36px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);cursor:pointer;display:flex;align-items:center;justify-content:center;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div style="flex:1;"><div style="font-size:11px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase;">New world</div><div style="font-size:18px;font-weight:750;">Build a world</div></div>
+        <button onClick="{{ saveWorld }}" style="background:linear-gradient(180deg,#a888ff,#8a63f0);border:none;border-radius:11px;padding:9px 16px;color:#fff;font-size:14px;font-weight:650;cursor:pointer;box-shadow:0 8px 20px -10px #7c56e6;">Create</button>
+      </div>
+
+      <div style="flex:1;overflow-y:auto;padding:16px 16px 24px;">
+        <!-- identity preview -->
+        <div style="display:flex;gap:13px;align-items:center;">
+          <div style="flex:0 0 auto;width:62px;height:62px;border-radius:18px;background:#2b2340;border:1px solid #3d3358;display:flex;align-items:center;justify-content:center;font-size:30px;">{{ wGlyph }}</div>
+          <div style="flex:1;min-width:0;">
+            <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">World name</label>
+            <input placeholder="Name your world" value="{{ wName }}" onInput="{{ onWName }}" style="margin-top:5px;width:100%;background:#171320;border:1px solid var(--line);border-radius:12px;padding:12px 13px;font-size:16px;font-weight:650;outline:none;"/>
+          </div>
+        </div>
+
+        <div style="margin-top:14px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Description</label>
+          <input placeholder="A one-line feel for the setting" value="{{ wDesc }}" onInput="{{ onWDesc }}" style="margin-top:6px;width:100%;background:#171320;border:1px solid var(--line);border-radius:12px;padding:12px 13px;font-size:14.5px;outline:none;color:#e2dcef;"/>
+        </div>
+
+        <div style="margin-top:16px;">
+          <label style="font-size:11px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;">Icon</label>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+            <sc-for list="{{ wGlyphs }}" as="g" hint-placeholder-count="6">
+              <button onClick="{{ g.onClick }}" style="width:46px;height:46px;border-radius:13px;background:{{ g.bg }};border:1px solid {{ g.border }};font-size:22px;cursor:pointer;display:flex;align-items:center;justify-content:center;">{{ g.g }}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- lore -->
+        <div style="margin-top:22px;background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:18px;padding:16px;">
+          <div style="display:flex;align-items:center;gap:9px;"><span style="font-size:18px;">📖</span><div><div style="font-size:15px;font-weight:700;">Starting lore <span style="font-size:12px;font-weight:600;color:var(--brandsoft);">· {{ wBookCount }} selected</span></div><div style="font-size:12px;color:var(--muted);margin-top:1px;">Pick books from your library to file into this world.</div></div></div>
+          <sc-if value="{{ hasAnyBooks }}" hint-placeholder-val="{{ true }}">
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:13px;">
+              <sc-for list="{{ wBookList }}" as="b" hint-placeholder-count="3">
+                <div onClick="{{ b.onToggle }}" style="display:flex;align-items:center;gap:11px;background:{{ b.rowBg }};border:1px solid {{ b.rowBorder }};border-radius:12px;padding:11px 12px;cursor:pointer;transition:all .15s;">
+                  <div style="flex:0 0 auto;width:22px;height:22px;border-radius:6px;border:2px solid {{ b.chkBorder }};background:{{ b.chkBg }};display:flex;align-items:center;justify-content:center;">
+                    <sc-if value="{{ b.selected }}" hint-placeholder-val="{{ false }}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 6"/></svg></sc-if>
+                  </div>
+                  <span style="font-size:16px;">{{ b.glyph }}</span>
+                  <div style="flex:1;min-width:0;"><div style="font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ b.title }}</div><div style="font-size:11.5px;color:var(--muted);">{{ b.meta }}</div></div>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
+          <div style="font-size:12px;color:var(--faint);margin-top:12px;line-height:1.5;">Import new books any time on the Lore page — they'll appear here to pick from.</div>
+        </div>
+
+        <!-- characters -->
+        <div style="margin-top:16px;background:linear-gradient(180deg,#1d1a28,#1a1624);border:1px solid var(--line);border-radius:18px;padding:16px;">
+          <div style="display:flex;align-items:center;gap:9px;"><span style="font-size:18px;">👥</span><div><div style="font-size:15px;font-weight:700;">Characters</div><div style="font-size:12px;color:var(--muted);margin-top:1px;">Add names now — flesh out their personality later.</div></div></div>
+          <div style="display:flex;gap:9px;margin-top:13px;">
+            <input placeholder="Character name" value="{{ wCharDraft }}" onInput="{{ onWChar }}" style="flex:1;min-width:0;background:#171320;border:1px solid var(--line);border-radius:11px;padding:12px 13px;font-size:14px;outline:none;"/>
+            <button onClick="{{ addWChar }}" style="flex:0 0 auto;background:#2b2340;border:1px solid #4a3d6b;border-radius:11px;padding:0 16px;color:var(--brandsoft);font-size:14px;font-weight:650;cursor:pointer;">Add</button>
+          </div>
+          <sc-if value="{{ hasWChars }}" hint-placeholder-val="{{ false }}">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:13px;">
+              <sc-for list="{{ wCharItems }}" as="c" hint-placeholder-count="2">
+                <div style="display:flex;align-items:center;gap:8px;background:#171320;border:1px solid var(--line);border-radius:20px;padding:5px 6px 5px 6px;">
+                  <span style="width:26px;height:26px;border-radius:50%;background:#2b2340;border:1px solid #4a3d6b;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:var(--brandsoft);">{{ c.initial }}</span>
+                  <span style="font-size:13.5px;font-weight:600;">{{ c.name }}</span>
+                  <button onClick="{{ c.onRemove }}" style="width:22px;height:22px;border-radius:50%;background:#00000040;border:none;color:var(--faint);font-size:13px;cursor:pointer;">×</button>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
+          <div style="font-size:12px;color:var(--faint);margin-top:13px;line-height:1.5;">After creating the world, open any character to set their personality chart, persona, and rules.</div>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- ===================== TOAST ===================== -->
+  <sc-if value="{{ toast }}" hint-placeholder-val="{{ false }}">
+    <div style="position:absolute;left:50%;bottom:86px;transform:translateX(-50%);z-index:70;background:#2b2340;border:1px solid #423860;color:#eee7fb;font-size:13.5px;font-weight:550;padding:11px 18px;border-radius:20px;box-shadow:0 12px 30px -12px #000;animation:lkRise .25s ease;white-space:nowrap;">{{ toast }}</div>
+  </sc-if>
+
+</div>
+</x-dc>
+<script>
+class Component extends DCLogic {
+  traitDefs = [
+    ['Cold','Warm'],['Timid','Bold'],['Serious','Playful'],['Even-tempered','Hot-headed'],
+    ['Harsh','Kind'],['Cunning','Honest'],['Plain-spoken','Sharp-witted'],['Guarded','Open'],
+    ['Submissive','Dominant'],['Laid-back','Energetic'],['Rough','Refined'],['Reserved','Flirtatious']
+  ];
+
+  voices = [
+    {id:'ember',name:'Ember',desc:'warm alto'},
+    {id:'wisp',name:'Wisp',desc:'soft & airy'},
+    {id:'ash',name:'Ash',desc:'low, gravelled'},
+    {id:'rune',name:'Rune',desc:'bright tenor'},
+    {id:'tide',name:'Tide',desc:'calm baritone'},
+    {id:'vesper',name:'Vesper',desc:'smoke & velvet'}
+  ];
+
+  worldsData = [
+    {id:'w1',name:'Ashfall Reach',desc:'High fantasy — ash, embers, and old oaths.',glyph:'🔥',tint:'#3a2a2a',lore:6,chars:3},
+    {id:'w2',name:'Neon Tide',desc:'Rain-slick cyber-noir on a drowning coast.',glyph:'🌃',tint:'#1f2f3a',lore:3,chars:2},
+    {id:'w3',name:'The Quiet House',desc:'A cozy, slow-burn mystery that listens back.',glyph:'🏚️',tint:'#26321f',lore:2,chars:1}
+  ];
+
+  charsData = {
+    w1:[
+      {id:'c1',name:'Nadine',gender:'Female',role:'Ranger of the Reach',color:'#b79cff',voice:'wisp',traits:[40,72,30,45,66,70,62,24,68,58,52,30],persona:'A ranger who learned to trust the treeline before people. Speaks plainly, watches everything.',memory:'Trusts you after the bridge at dawn. Knows you fear deep water. Still owes you an arrow.'},
+      {id:'c2',name:'Bram',gender:'Male',role:'Forge-keeper',color:'#e0a86b',voice:'ash',traits:[74,55,66,50,80,72,40,72,46,60,44,44],persona:'The town blacksmith. Broad laugh, soft heart, quietly grieving a missing brother.',memory:'You promised to bring word of his brother. Laughs at your worst jokes. Keeps a stool warm for you.'},
+      {id:'c3',name:'Sable',gender:'Other',role:'Whisper-broker',color:'#6fcfd0',voice:'vesper',traits:[36,60,58,52,40,18,78,20,70,54,66,64],persona:'Trades in secrets from the shadow of the market. Never gives a straight answer twice.',memory:'Owes you one favor and resents it. Believes you saw something you shouldn\u2019t have.'}
+    ],
+    w2:[
+      {id:'c4',name:'Ione',gender:'Female',role:'Netrunner',color:'#79b8ff',traits:[46,78,44,58,52,44,80,30,66,82,48,50],persona:'Runs the drowned datastreams. Fast, funny, allergic to sincerity.',memory:'Thinks you\u2019re either a cop or a chance. Hasn\u2019t decided which.'},
+      {id:'c5',name:'Cass',gender:'Male',role:'Fixer',color:'#f2879b',traits:[60,50,40,44,58,40,66,54,72,50,64,58],persona:'The fixer who knows everyone worth knowing and half the people who aren\u2019t.',memory:'Remembers you never paid the last tab.'}
+    ],
+    w3:[
+      {id:'c6',name:'Marlow',gender:'Other',role:'The house, listening',color:'#9fe0b0',traits:[50,30,42,40,74,66,58,44,40,28,70,40],persona:'Not quite a person. The house speaks when it wants to be understood.',memory:'Has counted every night you stayed. Keeps the third stair from creaking, for you.'}
+    ]
+  };
+
+  state = {
+    unlocked:false, splash:true, firstRun:false, pass:'', pass2:'',
+    screen:'chat', overlay:null, loreTab:'books',
+    mode:'story', draft:'',
+    activeWorld:'w1', selChars:['c1','c2'],
+    selectMode:false, selMsgs:[],
+    menuChar:null, memoryText:'', digestBuilding:false, digestPct:0,
+    digestText:'Ashfall Reach: a highland realm two generations after the Ember War. The great gate of the Reach has stayed shut for years, sealing the valley from the ash-plains beyond. Rangers keep the treeline; the forge-town of Cinderhold survives on old iron and older grudges. Nadine walks the borders. Bram keeps the last working forge. Sable brokers what everyone would rather forget. Magic is quiet here \u2014 it lives in oaths kept and broken.',
+    books:[
+      {id:'s1',title:'The Ashfall Chronicles, Vol. I',meta:'142k words · pasted',glyph:'📕',tint:'#2b2036',worldId:'w1',compressed:true},
+      {id:'s2',title:'Field Notes of a Ranger',meta:'38k words · text file',glyph:'📗',tint:'#202b26',worldId:'w1',compressed:false},
+      {id:'s3',title:'The Long Dusk',meta:'audiobook · 9h 12m',glyph:'📘',tint:'#202632',worldId:'w1',compressed:false},
+      {id:'s4',title:'Rain Ledger of the Sunk Ward',meta:'54k words · pasted',glyph:'📗',tint:'#202632',worldId:'w2',compressed:false}
+    ],
+    impMethod:'paste', impTitle:'', impBody:'', transcribing:false, transPct:0, impWorld:'w1',
+    digestSel:[], digestDone:false, digestWorld:'w1',
+    selectedModel:'m1', ctx:62,
+    campaigns:[], activeCampaign:null,
+    csWorld:'w1', csParty:[], csDifficulty:'Normal', csRules:'', csBrief:'', csGenerating:false, csGenPct:0,
+    campSheetChar:'',
+    csStatChar:'', csStats:{},
+    perkLibrary:[
+      {id:'talent',name:'Magic Talent',desc:'One innate power — edge on themed checks.'},
+      {id:'tough',name:'Tough',desc:'+4 maximum HP.'},
+      {id:'nimble',name:'Nimble',desc:'+1 Armor Class.'},
+      {id:'keen',name:'Keen Senses',desc:'Edge on Insight checks.'},
+      {id:'silver',name:'Silver Tongue',desc:'Edge on Presence checks.'},
+      {id:'brawler',name:'Brawler',desc:'+2 damage in melee.'},
+      {id:'lucky',name:'Lucky',desc:'Reroll one failed check per scene.'},
+      {id:'ward',name:'Arcane Ward',desc:'Shrug off the first hit each fight.'}
+    ],
+    perkFormId:null, perkFormName:'', perkFormDesc:'', perkFormOpen:false,
+    rolling:false, dieFace:20, lastRoll:null,
+    archives:[
+      {id:'a1',kind:'STORY',title:'The Bridge at Dawn',color:'#b79cff',tint:'#2b2340',excerpt:'Nadine and the user held the crossing until the ash-riders turned back.',meta:'Nadine · 3 days ago'},
+      {id:'a2',kind:'ADVENTURE',title:'Into the Underkeep',color:'#e0a86b',tint:'#33291d',excerpt:'A branching descent that ended with the third seal broken and Bram wounded.',meta:'Bram · last week'}
+    ],
+    formName:'', formGender:'Female', formGenderOther:'', formVoice:'ember', formWorld:'w1', formPersona:'', formRules:'Stay in character at all times. Never break the fourth wall. Keep replies vivid but concise. React to what the user actually says.', formTraits:[50,50,50,50,50,50,50,50,50,50,50,50], formDefault:false, formEditId:null,
+    wName:'', wDesc:'', wGlyph:'🔥', wBooks:[], wCharDraft:'', wCharItems:[],
+    toast:'',
+    messages:[
+      {id:1,role:'char',cid:'c1',text:'The gate hasn\u2019t opened in years. Whatever\u2019s left of the old road, the ash took it.'},
+      {id:2,role:'user',text:'Then we make our own way in. Bram \u2014 can you get us through the forge tunnel?'},
+      {id:3,role:'char',cid:'c2',text:'Aye, I can. The forge runs cold now, but I still know its bones. Mind the third shaft \u2014 it weeps ash after rain, and the footing goes to nothing.'},
+      {id:4,role:'char',cid:'c1',text:'Quietly, then. The Reach has ears even in the ash. If we\u2019re seen at the tunnel mouth, we don\u2019t get a second try.'}
+    ]
+  };
+
+  toastT = null;
+  flash(msg){ clearTimeout(this.toastT); this.setState({toast:msg}); this.toastT=setTimeout(()=>this.setState({toast:''}),1700); }
+
+  charById(id){ for(const w in this.charsData){ const f=this.charsData[w].find(c=>c.id===id); if(f) return f; } return null; }
+  tint(hex){ return hex+'22'; }
+
+  // ---- nav
+  go(screen){ this.setState({screen, overlay:null}); }
+  open(o){ this.setState({overlay:o}); }
+  close(){ this.setState({overlay:null}); }
+
+  // ---- chat
+  send(){
+    const t=this.state.draft.trim(); if(!t) return;
+    const msgs=[...this.state.messages,{id:Date.now(),role:'user',text:t}];
+    const pool={
+      c1:['I hear you. Give me a breath to think it through.','The treeline agrees with you. Barely.','Careful \u2014 that\u2019s the kind of plan that gets remembered.'],
+      c2:['Now that I can work with.','Ha! You\u2019ve got more nerve than sense. I like it.','Let me warm the iron first. Then we go.'],
+      c3:['Interesting. And what do I get for knowing that?','Mm. You didn\u2019t hear it from me.','Every answer has a price. This one\u2019s cheap \u2014 for now.'],
+      c4:['Copy. Routing us around the ice.','Cute. Do it again and mean it.','Give me thirty seconds and a clean line.'],
+      c5:['Consider it handled. Mostly.','That\u2019ll cost you. It always does.','Say the word.'],
+      c6:['\u2026the house shifts, just slightly, to make room for the thought.','I have kept this for you.','Stay. The kettle is nearly warm.']
+    };
+    let delay=350;
+    this.setState({messages:msgs,draft:''});
+    this.state.selChars.forEach((cid,i)=>{
+      const p=pool[cid]||['\u2026']; const line=p[Math.floor(Math.random()*p.length)];
+      setTimeout(()=>{ this.setState(s=>({messages:[...s.messages,{id:Date.now()+i,role:'char',cid,text:line}]})); }, delay);
+      delay+=650;
+    });
+  }
+  advPick(text){ this.setState({draft:text}); setTimeout(()=>this.send(),40); }
+  toggleSelectMode(){ this.setState(s=>({selectMode:!s.selectMode, selMsgs:[]})); }
+  toggleMsg(id){ this.setState(s=>({selMsgs:s.selMsgs.includes(id)?s.selMsgs.filter(x=>x!==id):[...s.selMsgs,id]})); }
+  deleteSelected(){ const n=this.state.selMsgs.length; this.setState(s=>({messages:s.messages.filter(m=>!s.selMsgs.includes(m.id)), selMsgs:[], selectMode:false})); this.flash(n+(n===1?' message deleted':' messages deleted')); }
+  saveToArchive(){
+    const S=this.state;
+    if(!S.messages.length){ this.close(); this.flash('Nothing to archive'); return; }
+    const names=S.selChars.map(id=>this.charById(id)).filter(Boolean).map(c=>c.name);
+    const who=names.length?names.join(' & '):'Untitled';
+    const kind=S.mode==='adventure'?'ADVENTURE':S.mode==='story'?'STORY':'CHAT';
+    const palette={STORY:['#b79cff','#2b2340'],ADVENTURE:['#e0a86b','#33291d'],CHAT:['#6fcfd0','#1e2f30']};
+    const [color,tint]=palette[kind];
+    const last=S.messages[S.messages.length-1].text||'';
+    const entry={id:'a'+Date.now(),kind,title:who,color,tint,excerpt:last.length>120?last.slice(0,120)+'\u2026':last,meta:S.messages.length+' messages · just now'};
+    this.setState(s=>({archives:[entry,...s.archives], overlay:null}));
+    this.flash('Saved to archives');
+  }
+
+  // ---- world/char selection
+  selectWorld(id){ const first=(this.charsData[id]||[])[0]; this.setState({activeWorld:id, selChars:first?[first.id]:[], screen:'characters'}); this.flash('Switched world'); }
+  toggleChar(id){
+    let s=[...this.state.selChars];
+    if(s.includes(id)) s=s.filter(x=>x!==id);
+    else s.push(id);
+    this.setState({selChars:s});
+  }
+
+  // ---- character sheet
+  openCreate(){
+    this.setState({overlay:'character', formEditId:null, formName:'', formGender:'Female', formGenderOther:'', formVoice:'ember', formWorld:this.state.activeWorld, formPersona:'', formRules:this.state.formRules, formTraits:[50,50,50,50,50,50,50,50,50,50,50,50], formDefault:false});
+  }
+  openEdit(id){
+    const c=this.charById(id); if(!c) return;
+    const preset=(c.gender==='Female'||c.gender==='Male'||c.gender==='Other');
+    this.setState({overlay:'character', formEditId:id, formName:c.name, formGender:preset?c.gender:'Other', formGenderOther:preset?'':(c.gender||''), formVoice:c.voice||'ember', formWorld:this.state.activeWorld, formPersona:c.persona, formRules:this.state.formRules, formTraits:[...c.traits], formDefault:false});
+  }
+  setTrait(i,v){ const t=[...this.state.formTraits]; t[i]=v; this.setState({formTraits:t}); }
+  saveCharacter(){
+    const name=this.state.formName.trim()||'Unnamed';
+    const gender=this.state.formGender==='Other'?(this.state.formGenderOther.trim()||'Other'):this.state.formGender;
+    if(this.state.formEditId){ const c=this.charById(this.state.formEditId); if(c){ c.name=name; c.gender=gender; c.voice=this.state.formVoice; c.persona=this.state.formPersona; c.traits=[...this.state.formTraits]; } }
+    else {
+      const wid=this.state.formWorld; const id='c'+Date.now();
+      const palette=['#b79cff','#e0a86b','#6fcfd0','#79b8ff','#f2879b','#9fe0b0'];
+      const col=palette[(this.charsData[wid]||[]).length % palette.length];
+      (this.charsData[wid]=this.charsData[wid]||[]).push({id,name,gender,voice:this.state.formVoice,role:'New character',color:col,traits:[...this.state.formTraits],persona:this.state.formPersona,memory:''});
+      const w=this.worldsData.find(x=>x.id===wid); if(w) w.chars++;
+    }
+    this.setState({overlay:null}); this.flash(this.state.formEditId?'Character saved':'Character created');
+  }
+  personaSentence(traits){
+    const idx=traits.map((v,i)=>({i,d:Math.abs(v-50),v})).filter(x=>x.d>15).sort((a,b)=>b.d-a.d).slice(0,3);
+    if(!idx.length) return 'Balanced and even-keeled \u2014 reveals themselves slowly, and rarely all at once.';
+    const words=idx.map(x=>this.traitDefs[x.i][x.v>50?1:0].toLowerCase());
+    const cap=w=>w.charAt(0).toUpperCase()+w.slice(1);
+    let list = words.length===1?cap(words[0]) : words.slice(0,-1).map((w,i)=>i===0?cap(w):w).join(', ')+', and '+words[words.length-1];
+    return list+' \u2014 that\u2019s the shape of them at a glance.';
+  }
+
+  // ---- world creation
+  openCreateWorld(){ this.setState({overlay:'world', wName:'', wDesc:'', wGlyph:'🔥', wBooks:[], wCharDraft:'', wCharItems:[]}); }
+  toggleWBook(id){ this.setState(s=>({wBooks:s.wBooks.includes(id)?s.wBooks.filter(x=>x!==id):[...s.wBooks,id]})); }
+  addWChar(){ const t=this.state.wCharDraft.trim(); if(!t) return; this.setState(s=>({wCharItems:[...s.wCharItems,t], wCharDraft:''})); }
+  removeWChar(i){ this.setState(s=>({wCharItems:s.wCharItems.filter((_,x)=>x!==i)})); }
+  saveWorld(){
+    const S=this.state; const name=S.wName.trim()||'New World';
+    const wid='w'+Date.now();
+    // file selected books into the new world
+    this.setState(s=>({books:s.books.map(b=>S.wBooks.includes(b.id)?{...b,worldId:wid}:b)}));
+    this.worldsData.push({id:wid,name,desc:S.wDesc.trim()||'A new world, waiting to be written.',glyph:S.wGlyph,tint:'#2b2340',lore:S.wBooks.length,chars:S.wCharItems.length});
+    const palette=['#b79cff','#e0a86b','#6fcfd0','#79b8ff','#f2879b','#9fe0b0'];
+    this.charsData[wid]=S.wCharItems.map((nm,i)=>({id:'c'+Date.now()+i,name:nm,gender:'Other',role:'New character',color:palette[i%palette.length],traits:[50,50,50,50,50,50,50,50,50,50,50,50],persona:'',memory:''}));
+    const first=this.charsData[wid][0];
+    this.setState({overlay:null, activeWorld:wid, selChars:first?[first.id]:[], screen:'worlds'});
+    this.flash('World created');
+  }
+  worldLoreCount(wid){ return this.state.books.filter(b=>b.worldId===wid).length; }
+  toggleDigestSel(id){ this.setState(s=>({digestSel:s.digestSel.includes(id)?s.digestSel.filter(x=>x!==id):[...s.digestSel,id]})); }
+  saveDigestToWorld(){
+    const S=this.state;
+    this.setState(s=>({books:s.books.map(b=>S.digestSel.includes(b.id)?{...b,compressed:true}:b), digestDone:false, digestSel:[]}));
+    this.flash('Digest saved to '+ (this.worldsData.find(w=>w.id===S.digestWorld)||{}).name);
+  }
+
+  // ================= CAMPAIGN MODE =================
+  abilities = [
+    {key:'STR',name:'Might'},{key:'DEX',name:'Agility'},{key:'CON',name:'Grit'},
+    {key:'INT',name:'Wits'},{key:'WIS',name:'Insight'},{key:'CHA',name:'Presence'}
+  ];
+  campPerks = [
+    {id:'talent',name:'Magic Talent',desc:'One innate power — edge on themed checks.'},
+    {id:'tough',name:'Tough',desc:'+4 maximum HP.'},
+    {id:'nimble',name:'Nimble',desc:'+1 Armor Class.'},
+    {id:'keen',name:'Keen Senses',desc:'Edge on Insight checks.'},
+    {id:'silver',name:'Silver Tongue',desc:'Edge on Presence checks.'},
+    {id:'brawler',name:'Brawler',desc:'+2 damage in melee.'},
+    {id:'lucky',name:'Lucky',desc:'Reroll one failed check per scene.'},
+    {id:'ward',name:'Arcane Ward',desc:'Shrug off the first hit each fight.'}
+  ];
+  mod(score){ return Math.floor((score-10)/2); }
+  fmtMod(m){ return (m>=0?'+':'')+m; }
+  deriveScores(traits){
+    const t=traits||[]; const g=i=>(t[i]==null?50:t[i]);
+    const sc=v=>Math.max(8,Math.min(18,Math.round(8+v/100*10)));
+    const avg=(...xs)=>xs.reduce((a,b)=>a+b,0)/xs.length;
+    return {
+      STR:sc(avg(g(1),g(8),g(3))),
+      DEX:sc(avg(g(9),g(6),g(2))),
+      CON:sc(avg(g(1),100-g(3),100-g(10))),
+      INT:sc(avg(g(6),100-g(5),g(10))),
+      WIS:sc(avg(100-g(2),100-g(3),g(7))),
+      CHA:sc(avg(g(0),g(7),g(11),g(4)))
+    };
+  }
+  campChar(id){
+    const c=this.charById(id); if(!c) return null;
+    const ov=(this.state.csStats||{})[id];
+    const scores= ov&&ov.scores ? {...ov.scores} : this.deriveScores(c.traits);
+    const mods={}; Object.keys(scores).forEach(k=>mods[k]=this.mod(scores[k]));
+    const maxHP=Math.max(14, 18 + mods.CON*4 + mods.STR*2);
+    return {id:c.id,name:c.name,initial:c.name[0],color:c.color,scores,mods,maxHP,baseMaxHP:maxHP,hp:maxHP,ac:11+mods.DEX,baseAC:11+mods.DEX,init:mods.DEX,perks:[],powers:ov&&ov.powers?[...ov.powers]:[],down:false};
+  }
+  roll4d6(){ const r=()=>1+Math.floor(Math.random()*6); const a=[r(),r(),r(),r()].sort((x,y)=>x-y); return a[1]+a[2]+a[3]; }
+  openCsStats(id){ const s={...this.state.csStats}; if(!s[id]){ s[id]={scores:{...this.deriveScores(this.charById(id).traits)},powers:[],powerDraft:''}; } this.setState({csStats:s, overlay:'csStats', csStatChar:id}); }
+  csSetScore(key,val){ const id=this.state.csStatChar; const s={...this.state.csStats}; s[id]={...s[id],scores:{...s[id].scores,[key]:Math.max(3,Math.min(20,val))}}; this.setState({csStats:s}); }
+  csRollAll(){ const id=this.state.csStatChar; const sc={}; this.abilities.forEach(a=>sc[a.key]=this.roll4d6()); const s={...this.state.csStats}; s[id]={...s[id],scores:sc}; this.setState({csStats:s}); }
+  csRollOne(key){ this.csSetScore(key,this.roll4d6()); }
+  csSetDraft(v){ const id=this.state.csStatChar; const s={...this.state.csStats}; s[id]={...s[id],powerDraft:v}; this.setState({csStats:s}); }
+  csAddPower(){ const id=this.state.csStatChar; const st=this.state.csStats[id]; const t=(st.powerDraft||'').trim(); if(!t) return; const s={...this.state.csStats}; s[id]={...st,powers:[...(st.powers||[]),t],powerDraft:''}; this.setState({csStats:s}); }
+  csRemovePower(i){ const id=this.state.csStatChar; const st=this.state.csStats[id]; const s={...this.state.csStats}; s[id]={...st,powers:st.powers.filter((_,x)=>x!==i)}; this.setState({csStats:s}); }
+  closeCsStats(){ this.setState({overlay:'campSetup'}); this.flash('Stats saved'); }
+  buildArc(worldName, party, diff){
+    const dcAdj=diff==='Easy'?-2:diff==='Hard'?2:0;
+    const hpMul=diff==='Easy'?0.8:diff==='Hard'?1.3:1;
+    const lead=party[0]?party[0].name:'the party';
+    const others=party.length>1?party.slice(1).map(p=>p.name).join(' and '):null;
+    const band=others?lead+', '+others:lead;
+    return [
+      {type:'scene',checkpoint:true,title:'The Shut Gate',prose:`${worldName} lies under a failing sky. ${band} gather at the great gate of the Reach — barred for a generation, and behind it the only road out of the ash. Something on the far side has begun to knock.`,choices:[{label:'Search for another way in'}]},
+      {type:'check',title:'The Ash-Chasm',ability:'DEX',dc:13+dcAdj,action:'Leap the crumbling ash-chasm',prose:'The old undercroft has fallen away into a throat of grey ash. A ledge waits on the far side — a running jump, if the footing holds.',successText:'A clean landing. Ash hisses where boots strike stone.',failText:'The lip crumbles. You haul yourself up spitting cinders — 4 damage.',dmg:4,resolved:false,outcome:null},
+      {type:'scene',title:'The Cold Forge',prose:`Beyond the chasm, ${lead} finds the dead forge of Cinderhold, its fires long out. Tools rust in their racks. A cold draft carries the smell of something that should not still be moving.`,choices:[{label:'Press deeper into the dark'}]},
+      {type:'combat',title:'Ash-Wraith',prose:'A shape uncoils from the banked cinders — a wraith of ash and old grief, reaching for the warmth of the living.',enemy:{name:'Ash-Wraith',glyph:'👻',maxHP:Math.round(22*hpMul),ac:13,atk:3,dmgSides:6},resolved:false},
+      {type:'scene',checkpoint:true,title:'The Sealed Door',prose:'Past the forge stands a door of black iron, ringed in glyphs from the Ember War. It hums when you near it. The way onward — and whatever guards the gate — lies behind it.',choices:[{label:'Examine the seal'}]},
+      {type:'check',title:'The Old Seal',ability:'INT',dc:15+dcAdj,action:'Decipher the Ember-War seal',prose:'The glyphs are a language of oaths, layered and deliberate. Read them right and the door opens. Read them wrong and the ward bites.',successText:'The glyphs resolve into a single kept promise. The seal sighs open.',failText:'A ward backlashes in a lash of frost — 5 damage.',dmg:5,resolved:false,outcome:null},
+      {type:'combat',title:'The Cinder Warden',boss:true,prose:'The gate-hall opens. At its center the Cinder Warden rises — crowned in living coals, sworn to keep the Reach shut until the ash goes cold. It will not step aside.',enemy:{name:'The Cinder Warden',glyph:'🔥',maxHP:Math.round(44*hpMul),ac:15,atk:5,dmgSides:8},resolved:false},
+      {type:'epilogue',title:'Embers Settle',prose:`The Warden folds back into cinders, its oath finally spent. The great gate grinds open on a grey dawn — the road out of the Reach, clear for the first time in a generation. ${band} step through. Whatever waits beyond, the way is theirs now.`}
+    ];
+  }
+  makeCampaign(worldId, partyIds, diff, title, rules, brief){
+    const world=this.worldsData.find(w=>w.id===worldId)||{name:'Unknown'};
+    const party=partyIds.map(id=>this.campChar(id)).filter(Boolean);
+    return {id:'camp'+Date.now()+Math.floor(Math.random()*99), title:title||('The Gate That Won\u2019t Open'), worldId, worldName:world.name, difficulty:diff, rules:rules||'', brief:brief||'', party, nodes:this.buildArc(world.name,party,diff), nodeIndex:0, log:[]};
+  }
+  componentDidMount(){
+    setTimeout(()=>this.setState({splash:false}), 3500);
+    // seed a sample in-progress campaign so the home reads real
+    const s=this.makeCampaign('w1',['c1','c2'],'Normal','The Gate That Won\u2019t Open');
+    s.nodeIndex=3; s.party[0].hp=Math.round(s.party[0].maxHP*0.7);
+    this.setState({campaigns:[s]});
+  }
+  openCampaignSetup(){ this.setState({overlay:'campSetup', csWorld:this.state.activeWorld, csParty:[], csDifficulty:'Normal', csRules:'', csBrief:'', csGenerating:false, csGenPct:0}); }
+  csToggleChar(id){ this.setState(s=>({csParty:s.csParty.includes(id)?s.csParty.filter(x=>x!==id):[...s.csParty,id]})); }
+  generateCampaign(){
+    const S=this.state; if(!S.csParty.length){ this.flash('Choose at least one character'); return; }
+    if(S.csGenerating) return;
+    this.setState({csGenerating:true, csGenPct:0});
+    const iv=setInterval(()=>{ this.setState(st=>{ const p=Math.min(100, st.csGenPct+6+Math.random()*10); if(p>=100){ clearInterval(iv); setTimeout(()=>{ const camp=this.makeCampaign(S.csWorld,S.csParty,S.csDifficulty,undefined,S.csRules,S.csBrief); this.setState(s2=>({campaigns:[camp,...s2.campaigns], activeCampaign:camp, overlay:'campPlay', csGenerating:false})); },450);} return {csGenPct:p}; }); },230);
+  }
+  resumeCampaign(id){ const c=this.state.campaigns.find(x=>x.id===id); if(c) this.setState({activeCampaign:c, overlay:'campPlay'}); }
+  saveCampaignToArchive(){
+    const c=this.state.activeCampaign; if(!c) return;
+    const total=c.nodes.length;
+    const entry={id:'a'+Date.now(),kind:'CAMPAIGN',title:c.title,color:'#b79cff',tint:'#2b2340',campId:c.id,
+      excerpt:c.worldName+' · '+c.difficulty+' · '+c.party.map(p=>p.name).join(', '),
+      meta:'Scene '+(c.nodeIndex+1)+' of '+total+' · saved just now'};
+    this.setState(s=>({archives:[entry, ...s.archives.filter(a=>a.campId!==c.id)]}));
+    this.flash('Campaign saved to archives');
+  }
+  openCampSheet(id){ this.setState({overlay:'campSheet', campSheetChar:id}); }
+  closeCampSheet(){ this.setState({overlay:'campPlay'}); }
+  perkOpenAdd(){ this.setState({perkFormOpen:true, perkFormId:null, perkFormName:'', perkFormDesc:''}); }
+  perkOpenEdit(id){ const p=this.state.perkLibrary.find(x=>x.id===id); if(!p) return; this.setState({perkFormOpen:true, perkFormId:id, perkFormName:p.name, perkFormDesc:p.desc}); }
+  perkCancel(){ this.setState({perkFormOpen:false, perkFormId:null, perkFormName:'', perkFormDesc:''}); }
+  perkSaveForm(){ const name=this.state.perkFormName.trim(); if(!name){ this.flash('Name required'); return; } const desc=this.state.perkFormDesc.trim(); let lib=[...this.state.perkLibrary]; if(this.state.perkFormId){ lib=lib.map(p=>p.id===this.state.perkFormId?{...p,name,desc}:p); } else { lib=[...lib,{id:'perk'+Date.now(),name,desc}]; } this.setState({perkLibrary:lib, perkFormOpen:false, perkFormId:null, perkFormName:'', perkFormDesc:''}); this.flash(this.state.perkFormId?'Updated':'Added'); }
+  perkDelete(id){ const c=this.state.activeCampaign; if(c){ c.party.forEach(p=>{ if(p.perks) p.perks=p.perks.filter(x=>x!==id); }); } this.setState(s=>({perkLibrary:s.perkLibrary.filter(p=>p.id!==id), perkFormOpen:s.perkFormId===id?false:s.perkFormOpen, perkFormId:s.perkFormId===id?null:s.perkFormId})); this.flash('Deleted'); }
+  toggleCampPerk(perkId){
+    const c=this.state.activeCampaign; if(!c) return; const p=c.party.find(x=>x.id===this.state.campSheetChar); if(!p) return;
+    p.perks=p.perks||[]; const had=p.perks.includes(perkId);
+    p.perks = had? p.perks.filter(x=>x!==perkId) : [...p.perks, perkId];
+    const newMax=p.baseMaxHP + (p.perks.includes('tough')?4:0);
+    if(perkId==='tough' && !had) p.hp=Math.min(newMax, p.hp+4);
+    p.maxHP=newMax; p.hp=Math.min(p.hp, p.maxHP);
+    p.ac=p.baseAC + (p.perks.includes('nimble')?1:0);
+    this.forceUpdate();
+  }
+  campNode(){ const c=this.state.activeCampaign; return c?c.nodes[c.nodeIndex]:null; }
+  campLog(msg){ const c=this.state.activeCampaign; if(c){ c.log=[{id:Date.now()+Math.random(),msg},...c.log].slice(0,20); } }
+  campAdvance(){ const c=this.state.activeCampaign; if(!c) return; if(c.nodeIndex<c.nodes.length-1){ c.nodeIndex++; const n=c.nodes[c.nodeIndex]; if(n.type==='combat'&&!n.enemy.hp){ n.enemy.hp=n.enemy.maxHP; } } this.setState({lastRoll:null}); }
+  doRoll(mod, target, done){
+    if(this.state.rolling) return;
+    this.setState({rolling:true, dieFace:1+Math.floor(Math.random()*20), lastRoll:null});
+    let ticks=0;
+    const iv=setInterval(()=>{
+      ticks++;
+      if(ticks<13){ this.setState({dieFace:1+Math.floor(Math.random()*20)}); }
+      else { clearInterval(iv); const nat=1+Math.floor(Math.random()*20); const total=nat+mod; const success=total>=target; this.setState({rolling:false, dieFace:nat}); done({nat,total,success,mod,target}); }
+    }, 55);
+  }
+  campAttemptCheck(charId){
+    const c=this.state.activeCampaign; const n=this.campNode(); if(!n||n.resolved) return;
+    const ch=c.party.find(p=>p.id===charId); if(!ch||ch.down) return;
+    const m=ch.mods[n.ability];
+    this.doRoll(m, n.dc, (r)=>{
+      const abName=(this.abilities.find(a=>a.key===n.ability)||{}).name;
+      if(r.success){ n.resolved=true; n.outcome={success:true, text:n.successText, roll:r}; this.campLog(`${ch.name} — ${abName} check: ${r.nat}${this.fmtMod(m)} = ${r.total} vs DC ${n.dc} · SUCCESS`); }
+      else { n.resolved=true; if(n.dmg){ ch.hp=Math.max(0, ch.hp-n.dmg); if(ch.hp===0) ch.down=true; } n.outcome={success:false, text:n.failText, roll:r}; this.campLog(`${ch.name} — ${abName} check: ${r.nat}${this.fmtMod(m)} = ${r.total} vs DC ${n.dc} · FAIL`); }
+      this.setState({lastRoll:{...r, ability:abName, actor:ch.name}});
+    });
+  }
+  campAttack(charId){
+    const c=this.state.activeCampaign; const n=this.campNode(); if(!n||n.type!=='combat'||n.resolved) return;
+    const ch=c.party.find(p=>p.id===charId); if(!ch||ch.down) return;
+    if(!n.enemy.hp) n.enemy.hp=n.enemy.maxHP;
+    const atkMod=Math.max(ch.mods.STR,ch.mods.DEX);
+    this.doRoll(atkMod, n.enemy.ac, (r)=>{
+      if(r.success){ const dmg=1+Math.floor(Math.random()*n.enemy.dmgSides)+Math.max(0,Math.max(ch.mods.STR,ch.mods.DEX)); n.enemy.hp=Math.max(0,n.enemy.hp-dmg); this.campLog(`${ch.name} hits ${n.enemy.name} for ${dmg} (${r.nat}${this.fmtMod(atkMod)} vs AC ${n.enemy.ac})`); this.setState({lastRoll:{...r, actor:ch.name, dmg, hit:true, enemy:n.enemy.name}}); }
+      else { this.campLog(`${ch.name} misses ${n.enemy.name} (${r.nat}${this.fmtMod(atkMod)} vs AC ${n.enemy.ac})`); this.setState({lastRoll:{...r, actor:ch.name, hit:false, enemy:n.enemy.name}}); }
+      // enemy retaliates if alive
+      if(n.enemy.hp>0){ setTimeout(()=>this.enemyStrike(), 500); }
+      else { n.resolved=true; this.campLog(`${n.enemy.name} is defeated!`); this.forceUpdate(); }
+    });
+  }
+  enemyStrike(){
+    const c=this.state.activeCampaign; const n=this.campNode(); if(!n||n.type!=='combat') return;
+    const living=c.party.filter(p=>!p.down); if(!living.length) return;
+    const target=living[Math.floor(Math.random()*living.length)];
+    const nat=1+Math.floor(Math.random()*20); const total=nat+n.enemy.atk;
+    if(total>=target.ac){ const dmg=1+Math.floor(Math.random()*n.enemy.dmgSides); target.hp=Math.max(0,target.hp-dmg); if(target.hp===0) target.down=true; this.campLog(`${n.enemy.name} strikes ${target.name} for ${dmg}${target.down?' — DOWN!':''}`); }
+    else { this.campLog(`${n.enemy.name} lunges at ${target.name} and misses`); }
+    this.forceUpdate();
+  }
+  csStatsVals(S){
+    if(S.overlay!=='csStats') return {csStatsActive:false};
+    const id=S.csStatChar; const c=this.charById(id); if(!c) return {csStatsActive:false};
+    const st=(S.csStats[id])||{scores:this.deriveScores(c.traits),powers:[],powerDraft:''};
+    const mods={}; this.abilities.forEach(a=>mods[a.key]=this.mod(st.scores[a.key]));
+    const maxHP=Math.max(14,18+mods.CON*4+mods.STR*2); const ac=11+mods.DEX;
+    return {
+      csStatsActive:true, cstName:c.name, cstInitial:c.name[0], cstColor:c.color, cstTint:this.tint(c.color),
+      cstHP:maxHP, cstAC:ac, cstInit:this.fmtMod(mods.DEX),
+      cstAbilities:this.abilities.map(a=>({key:a.key,name:a.name,score:st.scores[a.key],mod:this.fmtMod(mods[a.key]),
+        onMinus:()=>this.csSetScore(a.key,st.scores[a.key]-1), onPlus:()=>this.csSetScore(a.key,st.scores[a.key]+1), onRoll:()=>this.csRollOne(a.key)})),
+      cstRollAll:()=>this.csRollAll(),
+      cstPowers:(st.powers||[]).map((p,i)=>({text:p,onRemove:()=>this.csRemovePower(i)})),
+      cstHasPowers:(st.powers||[]).length>0,
+      cstDraft:st.powerDraft||'', onCstDraft:e=>this.csSetDraft(e.target.value), cstAddPower:()=>this.csAddPower(),
+      closeCsStats:()=>this.closeCsStats()
+    };
+  }
+  campSheetVals(S){
+    if(S.overlay!=='campSheet') return {campSheetActive:false};
+    const c=S.activeCampaign; if(!c) return {campSheetActive:false};
+    const p=c.party.find(x=>x.id===S.campSheetChar); if(!p) return {campSheetActive:false};
+    return {
+      campSheetActive:true, csName:p.name, csInitial:p.initial, csColor:p.color, csTint:this.tint(p.color),
+      csHP:p.hp, csMaxHP:p.maxHP, csAC:p.ac, csInit:this.fmtMod(p.init),
+      csAbilities:this.abilities.map(a=>({name:a.name, key:a.key, score:p.scores[a.key], mod:this.fmtMod(p.mods[a.key])})),
+      csPerks:S.perkLibrary.map(pk=>{ const on=(p.perks||[]).includes(pk.id); return {
+        id:pk.id, name:pk.name, desc:pk.desc, selected:on,
+        bg:on?'#241c3a':'#171320', border:on?'#6b4bd6':'#332e40',
+        chkBg:on?'#6b4bd6':'transparent', chkBorder:on?'#8a6ae0':'#4a4560',
+        onToggle:()=>this.toggleCampPerk(pk.id), onEdit:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.perkOpenEdit(pk.id); }, onDelete:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.perkDelete(pk.id); } }; }),
+      perkFormOpen:S.perkFormOpen, perkFormClosed:!S.perkFormOpen, perkFormEditing:!!S.perkFormId,
+      perkFormName:S.perkFormName, perkFormDesc:S.perkFormDesc,
+      onPerkName:e=>this.setState({perkFormName:e.target.value}), onPerkDesc:e=>this.setState({perkFormDesc:e.target.value}),
+      perkSaveForm:()=>this.perkSaveForm(), perkCancel:()=>this.perkCancel(), perkOpenAdd:()=>this.perkOpenAdd(),
+      perkFormLabel:S.perkFormId?'Save characteristic':'Add characteristic',
+      csPerkCount:(p.perks||[]).length,
+      closeCampSheet:()=>this.closeCampSheet()
+    };
+  }
+  campPlayVals(S, active, muted){
+    const c=S.activeCampaign;
+    if(!c) return {campActive:false};
+    const idx=c.nodeIndex, total=c.nodes.length, node=c.nodes[idx];
+    const isScene=node.type==='scene', isCheck=node.type==='check', isCombat=node.type==='combat', isEpi=node.type==='epilogue';
+    const hpc=p=>p.down?'#5a5470':(p.hp/p.maxHP>0.5?'#7ee0a6':(p.hp/p.maxHP>0.25?'#e0c06b':'#e0796b'));
+    const enemyHP=isCombat?(node.enemy.hp==null?node.enemy.maxHP:node.enemy.hp):0;
+    const combatDone=isCombat && node.enemy.hp!=null && node.enemy.hp<=0;
+    const allDown=c.party.every(p=>p.down);
+    const party=c.party.map(p=>({
+      id:p.id,name:p.name,initial:p.initial,color:p.color,tint:this.tint(p.color),
+      hp:p.hp,maxHP:p.maxHP,hpPct:Math.round(p.hp/p.maxHP*100)+'%',ac:p.ac,down:p.down,
+      hpColor:hpc(p), dim:p.down?'0.45':'1',
+      actLabel: isCheck?this.fmtMod(p.mods[node.ability]) : (isCombat?this.fmtMod(Math.max(p.mods.STR,p.mods.DEX)):''),
+      actable:(isCheck && !node.resolved && !p.down) || (isCombat && !combatDone && !p.down),
+      cardBg:((isCheck && !node.resolved && !p.down)||(isCombat && !combatDone && !p.down))?'#241c3a':'#1d1a26',
+      cardBorder:((isCheck && !node.resolved && !p.down)||(isCombat && !combatDone && !p.down))?'#4a3d6b':'#332e40',
+      onAct: isCheck?(()=>this.campAttemptCheck(p.id)) : isCombat?(()=>this.campAttack(p.id)) : (()=>{}),
+      perkCount:(p.perks||[]).length, hasPerks:(p.perks||[]).length>0,
+      onSheet:(e)=>{ if(e&&e.stopPropagation) e.stopPropagation(); this.openCampSheet(p.id); }
+    }));
+    const lr=S.lastRoll; let rollText='',rollColor='#a79fb8',rollSub='';
+    if(lr){ if(lr.hit!==undefined){ rollText=lr.hit?('Hit — '+lr.dmg+' dmg'):'Miss'; rollColor=lr.hit?'#7ee0a6':'#e0796b'; rollSub=lr.actor+': '+lr.nat+' '+this.fmtMod(lr.mod)+' = '+lr.total+' vs AC '+lr.target; }
+      else { rollText=lr.success?'Success':'Failure'; rollColor=lr.success?'#7ee0a6':'#e0796b'; rollSub=lr.actor+' · '+lr.ability+': '+lr.nat+' '+this.fmtMod(lr.mod)+' = '+lr.total+' vs DC '+lr.target; } }
+    const abName=isCheck?(this.abilities.find(a=>a.key===node.ability)||{}).name:'';
+    const showContinue = (isCheck&&node.resolved) || combatDone;
+    return {
+      campActive:true, campTitle:c.title, campWorldName:c.worldName, campDiff:c.difficulty, saveCampaign:()=>this.saveCampaignToArchive(),
+      campHasRules:!!(c.rules&&c.rules.trim()), campRules:c.rules||'',
+      campSceneLabel:'Scene '+(idx+1)+' / '+total, campPct:Math.round(idx/(total-1)*100)+'%',
+      campParty:party, partyActHint:isCheck?'Tap a hero to attempt this check':(isCombat&&!combatDone?'Tap a hero to strike':''),
+      nodeTitle:node.title, nodeProse:node.prose, nodeCheckpoint:!!node.checkpoint, nodeIsBoss:!!node.boss,
+      nodeIsScene:isScene, nodeIsCheck:isCheck, nodeIsCombat:isCombat, nodeIsEpilogue:isEpi,
+      campIsStory:isScene||isEpi, campIsAction:isCheck||isCombat,
+      encounterLabel: isCombat?('Combat'):(isCheck?'Skill check':''),
+      encounterSub: isCombat?node.enemy.name:(isCheck?node.title:''),
+      sceneChoices:isScene?node.choices.map(ch=>({label:ch.label,onClick:()=>this.campAdvance()})):[],
+      checkAbility:abName, checkDC:isCheck?node.dc:0, checkAction:isCheck?node.action:'',
+      checkResolved:isCheck?node.resolved:false,
+      checkOutcomeText:isCheck&&node.outcome?node.outcome.text:'',
+      checkOutcomeColor:isCheck&&node.outcome?(node.outcome.success?'#7ee0a6':'#e0796b'):'#a79fb8',
+      checkOutcomeBg:isCheck&&node.outcome?(node.outcome.success?'#16281f':'#2a1a1a'):'#171320',
+      checkOutcomeBorder:isCheck&&node.outcome?(node.outcome.success?'#2c4a38':'#4d2f31'):'#332e40',
+      enemyName:isCombat?node.enemy.name:'', enemyGlyph:isCombat?node.enemy.glyph:'', enemyAC:isCombat?node.enemy.ac:0,
+      enemyHP:enemyHP, enemyMaxHP:isCombat?node.enemy.maxHP:0, enemyHPpct:isCombat?Math.round(enemyHP/node.enemy.maxHP*100)+'%':'0%',
+      combatDone, enemyDefeatedName:isCombat?node.enemy.name:'',
+      rolling:S.rolling, dieFace:S.dieFace, dieSpin:S.rolling?'lkSpin .5s linear infinite':'none',
+      diceVisible:isCheck||isCombat, hasLog:c.log.length>0,
+      hasRoll:!!lr, rollText, rollColor, rollSub,
+      campLog:c.log.slice(0,6),
+      showContinue, onContinue:()=>this.campAdvance(),
+      continueLabel:isCheck?'Continue':'Press on',
+      finishCampaign:()=>this.close(),
+      allDown, onRetreat:()=>this.close()
+    };
+  }
+
+  // ---- memory
+  openMemory(id){ const c=this.charById(id); this.setState({overlay:'memory', menuChar:id, memoryText:c?c.memory:''}); }
+  saveMem(){ const c=this.charById(this.state.menuChar); if(c) c.memory=this.state.memoryText; }
+  clearMem(){ this.setState({memoryText:''}); this.flash('Memory cleared'); }
+
+  // ---- lore
+  buildDigest(){ if(this.state.digestBuilding) return; if(!this.state.digestSel.length){ this.flash('Select books to compress'); return; } this.setState({digestBuilding:true,digestPct:0,digestDone:false}); const iv=setInterval(()=>{ this.setState(s=>{ const p=Math.min(100,s.digestPct+7+Math.random()*9); if(p>=100){ clearInterval(iv); setTimeout(()=>{this.setState({digestBuilding:false,digestDone:true});},400);} return {digestPct:p}; }); },220); }
+  addBook(){
+    const S=this.state; const title=S.impTitle.trim()||'Untitled import';
+    const metaMap={paste:'pasted',file:'text file',youtube:'YouTube transcript',audio:'audiobook'};
+    const words=(20+Math.floor(Math.random()*120))+'k words';
+    const book={id:'s'+Date.now(),title,meta:words+' · '+metaMap[S.impMethod],glyph:'📗',tint:'#202632',worldId:S.impWorld,compressed:false};
+    this.setState(s=>({books:[...s.books,book], overlay:null, impTitle:'', impBody:''}));
+    this.flash('Imported to '+ (this.worldsData.find(w=>w.id===S.impWorld)||{}).name);
+  }
+  doImport(){ const m=this.state.impMethod; if(m==='youtube'||m==='audio'){ if(this.state.transcribing) return; this.setState({transcribing:true,transPct:0}); const iv=setInterval(()=>{ this.setState(s=>{ const p=Math.min(100,s.transPct+5+Math.random()*8); if(p>=100){ clearInterval(iv); setTimeout(()=>{this.setState({transcribing:false}); this.addBook();},400);} return {transPct:p}; }); },240); } else { this.addBook(); } }
+
+  renderVals(){
+    const S=this.state;
+    const active='#9d7bff', muted='#6f6685';
+    const seg=(name)=> S.mode===name;
+    const selChars=S.selChars.map(id=>this.charById(id)).filter(Boolean);
+    const names=selChars.map(c=>c.name);
+    const headerTitle = names.length===0?'Choose a character' : names.length<=2?names.join(' & ') : names.slice(0,-1).join(', ')+' & '+names[names.length-1];
+
+    // messages
+    const messages = S.messages.map(m=>{
+      const ck=S.selMsgs.includes(m.id);
+      const base={selectMode:S.selectMode, checked:ck, onCheck:()=>this.toggleMsg(m.id), onRowClick:S.selectMode?(()=>this.toggleMsg(m.id)):(()=>{}), chkBg:ck?'#6b4bd6':'transparent', chkBorder:ck?'#8a6ae0':'#4a4560'};
+      if(m.role==='user') return {...base,id:m.id,isUser:true,isChar:false,text:m.text,time:'now'};
+      const c=this.charById(m.cid)||{name:'?',color:'#9d7bff'};
+      return {...base,id:m.id,isUser:false,isChar:true,text:m.text,speaker:c.name,initial:c.name[0],color:c.color,tint:this.tint(c.color)};
+    });
+
+    // mode segs
+    const modeSegs=['chat','story','adventure'].map(name=>({
+      label:name.charAt(0).toUpperCase()+name.slice(1),
+      onClick:()=>this.setState({mode:name}),
+      bg: seg(name)?'linear-gradient(180deg,#7d5fe0,#6b4bd6)':'transparent',
+      color: seg(name)?'#fff':muted,
+      shadow: seg(name)?'0 6px 16px -8px #6b4bd6':'none'
+    }));
+
+    // worlds
+    const worlds=this.worldsData.map(w=>({
+      ...w, lore:this.worldLoreCount(w.id), active:w.id===S.activeWorld,
+      bg: w.id===S.activeWorld?'linear-gradient(160deg,#241c3a,#1b1628)':'#1d1a26',
+      border: w.id===S.activeWorld?'#4a3d6b':'#332e40',
+      tint:w.tint,
+      onSelect:()=>this.selectWorld(w.id),
+      onMenu:(e)=>{e.stopPropagation(); this.flash('World: rename · delete');}
+    }));
+
+    // character cards
+    const list=this.charsData[S.activeWorld]||[];
+    const charCards=list.map(c=>({
+      id:c.id,name:c.name,role:c.role,gender:c.gender,voiceName:(this.voices.find(v=>v.id===c.voice)||{}).name||'Ember',initial:c.name[0],color:c.color,tint:this.tint(c.color),
+      selected:S.selChars.includes(c.id),
+      border:S.selChars.includes(c.id)?c.color:'#332e40',
+      onToggle:()=>this.toggleChar(c.id),
+      onMenu:(e)=>{e.stopPropagation(); this.setState({overlay:'charMenu',menuChar:c.id});}
+    }));
+    const selectedChips=selChars.map(c=>({name:c.name,color:c.color,tint:this.tint(c.color),onRemove:()=>this.toggleChar(c.id)}));
+
+    // char menu actions
+    const mc=this.charById(S.menuChar);
+    const charMenuActions=[
+      {label:'Edit character card',icon:'\u270E',color:'#ece7f5',onClick:()=>this.openEdit(S.menuChar)},
+      {label:'Open memory',icon:'\uD83E\uDDE0',color:'#ece7f5',onClick:()=>this.openMemory(S.menuChar)},
+      {label:'Delete character',icon:'\uD83D\uDDD1',color:'#e6a9b4',onClick:()=>{ const w=S.activeWorld; this.charsData[w]=this.charsData[w].filter(x=>x.id!==S.menuChar); const wd=this.worldsData.find(x=>x.id===w); if(wd)wd.chars--; this.setState({overlay:null,selChars:S.selChars.filter(x=>x!==S.menuChar)}); this.flash('Character deleted'); }}
+    ];
+
+    // chat actions
+    const chatActions=[
+      {label:'New conversation',icon:'\u2795',color:'#ece7f5',onClick:()=>{this.setState({overlay:null,messages:[]}); this.flash('New conversation');}},
+      {label:'Save chat to archives',icon:'\uD83D\uDCE6',color:'#ece7f5',onClick:()=>this.saveToArchive()},
+      {label:'Clear this chat',icon:'\uD83E\uDDF9',color:'#e6a9b4',onClick:()=>{this.setState({overlay:null,messages:[]}); this.flash('Chat cleared');}}
+    ];
+
+    // conversations
+    const conversations=[
+      {id:'v1',title:'The forge tunnel',meta:'Story · 24 messages · today',active:true},
+      {id:'v2',title:'Nightwatch on the wall',meta:'Chat · 8 messages · yesterday'},
+      {id:'v3',title:'The gate that won\u2019t open',meta:'Adventure · 41 messages · Mon'}
+    ].map(c=>({...c,bg:c.active?'#241c3a':'#1d1a26',border:c.active?'#4a3d6b':'#332e40',onOpen:()=>{this.close(); this.flash('Opened');},onDelete:(e)=>{e.stopPropagation(); this.flash('Deleted');}}));
+
+    // lore tabs
+    const loreTabs=[['books','Books'],['digest','Digest'],['archive','Archives']].map(([k,l])=>({label:l,onClick:()=>this.setState({loreTab:k}),bg:S.loreTab===k?'linear-gradient(180deg,#7d5fe0,#6b4bd6)':'transparent',color:S.loreTab===k?'#fff':muted}));
+    const worldBooks=S.books.filter(b=>b.worldId===S.activeWorld);
+    const stories=worldBooks.map(s=>({...s,
+      badgeLabel:s.compressed?'Compressed':'Not compressed',
+      badgeColor:s.compressed?'#7ee0a6':'#c9a86b',
+      badgeBg:s.compressed?'#16281f':'#2a2418',
+      badgeBorder:s.compressed?'#2c4a38':'#4a3f28',
+      onDelete:()=>{this.setState(st=>({books:st.books.filter(x=>x.id!==s.id)})); this.flash('Removed from lore');}
+    }));
+    // digest book checklist (active world)
+    const digestBooks=worldBooks.map(b=>({id:b.id,title:b.title,meta:b.meta,glyph:b.glyph,tint:b.tint,
+      selected:S.digestSel.includes(b.id),
+      chkBg:S.digestSel.includes(b.id)?'#6b4bd6':'transparent',
+      chkBorder:S.digestSel.includes(b.id)?'#8a6ae0':'#4a4560',
+      onToggle:()=>this.toggleDigestSel(b.id)}));
+    const digestWorldChips=this.worldsData.map(w=>({name:w.name,onClick:()=>this.setState({digestWorld:w.id}),bg:S.digestWorld===w.id?'#2b2340':'#171320',border:S.digestWorld===w.id?'#6b4bd6':'#332e40',color:S.digestWorld===w.id?'#b79cff':'#a79fb8'}));
+    const archives=S.archives.map(a=>({...a, isCampaign:a.kind==='CAMPAIGN', notCampaign:a.kind!=='CAMPAIGN', onResume:()=>this.resumeCampaign(a.campId), onToLore:()=>this.flash('Added back to lore'),onDelete:()=>{this.setState(s=>({archives:s.archives.filter(x=>x.id!==a.id)})); this.flash('Archive deleted');}}));
+
+    // import method highlight
+    const impBg=(m)=>S.impMethod===m?'#2b2340':'#171320';
+    const impBd=(m)=>S.impMethod===m?'#4a3d6b':'#332e40';
+    const impHints={paste:'Paste the full text of a book, transcript, or notes\u2026',file:'Selected file contents appear here\u2026',youtube:'Paste a YouTube URL above; the transcript will fill in here.',audio:'Choose an audio file above; the transcription will fill in here.'};
+
+    // models
+    const models=[
+      {id:'m1',name:'Mythomax-L2',size:'13B · local'},
+      {id:'m2',name:'Nous-Hermes 2',size:'34B · local'},
+      {id:'m3',name:'Llama-3',size:'70B · local'}
+    ].map(m=>({...m,selected:S.selectedModel===m.id,border:S.selectedModel===m.id?'#4a3d6b':'#332e40',dot:S.selectedModel===m.id?active:'#4a4560',onSelect:()=>this.setState({selectedModel:m.id})}));
+    const ctxLabels=v=>{ const k=Math.round(4+ (v/100)*124); return k+'K tokens'; };
+
+    // form
+    const fw=this.worldsData.find(w=>w.id===S.formWorld);
+    const formColor = S.formEditId?(this.charById(S.formEditId)||{}).color||active : '#b79cff';
+    const formWorlds=this.worldsData.map(w=>({name:w.name,onClick:()=>this.setState({formWorld:w.id}),bg:S.formWorld===w.id?'#2b2340':'#1d1a26',border:S.formWorld===w.id?'#4a3d6b':'#332e40',color:S.formWorld===w.id?'#b79cff':'#a79fb8'}));
+    const formGenders=['Female','Male','Other'].map(g=>({label:g,onClick:()=>this.setState({formGender:g}),bg:S.formGender===g?'#2b2340':'#171320',border:S.formGender===g?'#4a3d6b':'#332e40',color:S.formGender===g?'#b79cff':'#a79fb8'}));
+    const formVoiceList=this.voices.map(v=>({id:v.id,name:v.name,desc:v.desc,selected:S.formVoice===v.id,bg:S.formVoice===v.id?'#241c3a':'#171320',border:S.formVoice===v.id?v.id&&'#6b4bd6':'#332e40',nameColor:S.formVoice===v.id?'#e9e4f4':'#c9bfe4',dotBorder:S.formVoice===v.id?'#9d7bff':'#4a4560',dotOn:S.formVoice===v.id,onClick:()=>this.setState({formVoice:v.id})}));
+    const traitRows=this.traitDefs.map((d,i)=>({
+      low:d[0],high:d[1],
+      lowColor:S.formTraits[i]<45?'#c9bfe4':'#6f6685',
+      highColor:S.formTraits[i]>55?'#c9bfe4':'#6f6685',
+      fill:S.formTraits[i]+'%',
+      onTrack:(e)=>{ if(e.type==='pointermove' && !(e.buttons&1)) return; const r=e.currentTarget.getBoundingClientRect(); const f=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)); this.setTrait(i,Math.round(f*100)); if(e.pointerId!=null && e.currentTarget.setPointerCapture){ try{e.currentTarget.setPointerCapture(e.pointerId);}catch(_){} } }
+    }));
+
+    const isLocked=!S.unlocked;
+    const ov=S.overlay;
+
+    return {
+      isLocked,
+      showSplash:S.splash, dismissSplash:()=>this.setState({splash:false}),
+      lockLabel:S.firstRun?'Create a passphrase':'Enter your passphrase',
+      unlockLabel:S.firstRun?'Create vault':'Unlock',
+      toggleFirstRunLabel:S.firstRun?'\u2190 I already have a vault':'First time? Create a new vault',
+      pass:S.pass, pass2:S.pass2, firstRun:S.firstRun,
+      onPass:e=>this.setState({pass:e.target.value}), onPass2:e=>this.setState({pass2:e.target.value}),
+      toggleFirstRun:()=>this.setState({firstRun:!S.firstRun}),
+      unlock:()=>this.setState({unlocked:true}),
+      lock:()=>this.setState({unlocked:false,pass:'',overlay:null}),
+
+      isChat:S.screen==='chat', isWorlds:S.screen==='worlds', isChars:S.screen==='characters', isLore:S.screen==='lore', isSettings:S.screen==='settings', isCampaign:S.screen==='campaign',
+      goChat:()=>this.go('chat'), goWorlds:()=>this.go('worlds'), goChars:()=>this.go('characters'), goLore:()=>this.go('lore'), goSettings:()=>this.go('settings'), goCampaign:()=>this.go('campaign'),
+      tabChat:S.screen==='chat'?active:muted, tabWorlds:S.screen==='worlds'?active:muted, tabChars:S.screen==='characters'?active:muted, tabLore:S.screen==='lore'?active:muted, tabSettings:S.screen==='settings'?active:muted, tabCampaign:S.screen==='campaign'?active:muted,
+
+      // chat
+      headerTitle, activeAvatars:selChars.map(c=>({initial:c.name[0],color:c.color,tint:this.tint(c.color)})),
+      sceneLabel:'Ashfall Reach · '+ (S.mode.charAt(0).toUpperCase()+S.mode.slice(1)) +' mode',
+      messages, modeSegs, isAdventure:S.mode==='adventure',
+      advChoices:[
+        {label:'Slip into the tunnel now, before the light fails.',onClick:()=>this.advPick('We go now, before the light fails.')},
+        {label:'Wait for Bram to warm the forge and cover our tracks.',onClick:()=>this.advPick('Wait \u2014 let Bram warm the forge first.')},
+        {label:'Ask Nadine what she\u2019s not telling you.',onClick:()=>this.advPick('Nadine \u2014 what aren\u2019t you telling me?')}
+      ],
+      draft:S.draft, onDraft:e=>this.setState({draft:e.target.value}),
+      composerHint: selChars.length? 'Message '+headerTitle+'\u2026' : 'Choose a character first\u2026',
+      send:()=>this.send(), toggleMic:()=>this.flash('Voice input (coming soon)'),
+      openConversations:()=>this.open('conversations'), openChatMenu:()=>this.open('chatMenu'),
+      selectMode:S.selectMode, toggleSelectMode:()=>this.toggleSelectMode(),
+      selBtnBg:S.selectMode?'#6b4bd6':'var(--panel2)', selBtnBorder:S.selectMode?'#8a6ae0':'var(--line)', selBtnColor:S.selectMode?'#fff':'var(--muted)',
+      selCount:S.selMsgs.length, selCountLabel:S.selMsgs.length+(S.selMsgs.length===1?' selected':' selected'),
+      noneChecked:S.selMsgs.length===0, deleteSelected:()=>this.deleteSelected(), composerVisible:!S.selectMode,
+      deleteBtnBg:S.selMsgs.length?'#3a1e26':'#241f2b', deleteBtnBorder:S.selMsgs.length?'#5e2f3b':'#332e40', deleteBtnColor:S.selMsgs.length?'#f0a6b3':'#5a5470',
+
+      // worlds
+      worlds, newWorld:()=>this.openCreateWorld(),
+      wName:S.wName, onWName:e=>this.setState({wName:e.target.value}),
+      wDesc:S.wDesc, onWDesc:e=>this.setState({wDesc:e.target.value}),
+      wGlyph:S.wGlyph, wPreviewName:S.wName.trim()||'New World',
+      wGlyphs:['🔥','🌃','🏚️','🌲','⚔️','🌊','🏰','🌙','🗺️','🕯️'].map(g=>({g,onClick:()=>this.setState({wGlyph:g}),bg:S.wGlyph===g?'#2b2340':'#171320',border:S.wGlyph===g?'#6b4bd6':'#332e40'})),
+      wBookList:S.books.map(b=>({id:b.id,title:b.title,meta:b.meta,glyph:b.glyph,tint:b.tint,
+        selected:S.wBooks.includes(b.id),
+        rowBg:S.wBooks.includes(b.id)?'#241c3a':'#171320', rowBorder:S.wBooks.includes(b.id)?'#4a3d6b':'#332e40',
+        chkBg:S.wBooks.includes(b.id)?'#6b4bd6':'transparent', chkBorder:S.wBooks.includes(b.id)?'#8a6ae0':'#4a4560',
+        onToggle:()=>this.toggleWBook(b.id)})),
+      hasAnyBooks:S.books.length>0, wBookCount:S.wBooks.length,
+      wCharDraft:S.wCharDraft, onWChar:e=>this.setState({wCharDraft:e.target.value}), addWChar:()=>this.addWChar(),
+      wCharItems:S.wCharItems.map((t,i)=>({name:t, initial:(t[0]||'?').toUpperCase(), onRemove:()=>this.removeWChar(i)})),
+      hasWChars:S.wCharItems.length>0,
+      saveWorld:()=>this.saveWorld(), sheetWorld:ov==='world',
+
+      // characters
+      activeWorldName:(this.worldsData.find(w=>w.id===S.activeWorld)||{}).name||'',
+      charCards, selectedChips, noneSelected:selChars.length===0,
+      openCreateChar:()=>this.openCreate(),
+
+      // menus
+      overlayOpen: !!ov && ov!=='character' && ov!=='world' && ov!=='campSetup' && ov!=='campPlay' && ov!=='campSheet' && ov!=='csStats',
+      closeOverlay:()=>this.close(),
+      sheetChatMenu:ov==='chatMenu', sheetConversations:ov==='conversations', sheetCharMenu:ov==='charMenu', sheetMemory:ov==='memory', sheetImport:ov==='import', sheetCharacter:ov==='character',
+      chatActions, charMenuActions, menuCharName:mc?mc.name:'',
+      conversations, newConversation:()=>{this.close(); this.flash('New conversation');},
+
+      // memory
+      memoryText:S.memoryText, onMemory:e=>this.setState({memoryText:e.target.value}),
+      clearMemory:()=>this.clearMem(),
+      saveMemory:()=>{this.saveMem(); this.close(); this.flash('Memory saved');},
+
+      // lore
+      loreIsBooks:S.loreTab==='books', loreIsDigest:S.loreTab==='digest', loreIsArchive:S.loreTab==='archive',
+      loreTabs, stories, storyCount:stories.length+' books', hasBooks:stories.length>0, archives,
+      openImport:()=>this.open('import'),
+      digestText:S.digestText, onDigest:e=>this.setState({digestText:e.target.value}),
+      digestBuilding:S.digestBuilding, digestPct:Math.round(S.digestPct),
+      buildDigest:()=>this.buildDigest(), saveDigest:()=>this.flash('Digest saved'),
+      digestBooks, hasDigestBooks:digestBooks.length>0, digestSelCount:S.digestSel.length, digestBuildDisabled:S.digestSel.length===0, digestBtnOpacity:S.digestSel.length?'1':'.5',
+      digestDone:S.digestDone, digestWorldChips, saveDigestToWorld:()=>this.saveDigestToWorld(),
+      digestWorldName:(this.worldsData.find(w=>w.id===S.digestWorld)||{}).name||'',
+
+      // import
+      impTitle:S.impTitle, onImpTitle:e=>this.setState({impTitle:e.target.value}),
+      impBody:S.impBody, onImpBody:e=>this.setState({impBody:e.target.value}),
+      impHint:impHints[S.impMethod],
+      pickPaste:()=>this.setState({impMethod:'paste'}), pickFile:()=>this.setState({impMethod:'file'}), pickYt:()=>this.setState({impMethod:'youtube'}), pickAudio:()=>this.setState({impMethod:'audio'}),
+      impPasteBg:impBg('paste'),impPasteBorder:impBd('paste'),impFileBg:impBg('file'),impFileBorder:impBd('file'),impYtBg:impBg('youtube'),impYtBorder:impBd('youtube'),impAudioBg:impBg('audio'),impAudioBorder:impBd('audio'),
+      transcribing:S.transcribing, transPct:Math.round(S.transPct),
+      importBtnLabel:(S.impMethod==='youtube'||S.impMethod==='audio')?'Transcribe & import':'Import to '+((this.worldsData.find(w=>w.id===S.impWorld)||{}).name||'world'),
+      doImport:()=>this.doImport(),
+      impWorldChips:this.worldsData.map(w=>({name:w.name,onClick:()=>this.setState({impWorld:w.id}),bg:S.impWorld===w.id?'#2b2340':'#171320',border:S.impWorld===w.id?'#6b4bd6':'#332e40',color:S.impWorld===w.id?'#b79cff':'#a79fb8'})),
+
+      // settings
+      models, ctxLabel:ctxLabels(S.ctx), ctxFill:S.ctx+'%',
+      onCtxTrack:(e)=>{ if(e.type==='pointermove' && !(e.buttons&1)) return; const r=e.currentTarget.getBoundingClientRect(); const f=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)); this.setState({ctx:Math.round(f*100)}); if(e.pointerId!=null && e.currentTarget.setPointerCapture){ try{e.currentTarget.setPointerCapture(e.pointerId);}catch(_){} } },
+      connAddr:'192.168.1.42:8777', connCode:'AR-4821',
+
+      // character sheet
+      sheetTitle:S.formEditId?'Edit '+ (S.formName||'character') :'New character',
+      formName:S.formName, onFormName:e=>this.setState({formName:e.target.value}),
+      formInitial:(S.formName.trim()[0]||'?').toUpperCase(),
+      formColor, formTint:this.tint(formColor),
+      formWorlds, formGenders,
+      showGenderOther:S.formGender==='Other', formGenderOther:S.formGenderOther, onFormGenderOther:e=>this.setState({formGenderOther:e.target.value}),
+      formVoiceList,
+      traitRows, personaPreview:this.personaSentence(S.formTraits),
+      resetTraits:()=>this.setState({formTraits:[50,50,50,50,50,50,50,50,50,50,50,50]}),
+      formPersona:S.formPersona, onFormPersona:e=>this.setState({formPersona:e.target.value}),
+      formRules:S.formRules, onFormRules:e=>this.setState({formRules:e.target.value}),
+      toggleDefault:()=>this.setState({formDefault:!S.formDefault}),
+      defaultToggleBg:S.formDefault?'#6b4bd6':'#3a3350', defaultToggleX:S.formDefault?'21px':'3px',
+      saveCharacter:()=>this.saveCharacter(),
+
+      // ===== CAMPAIGN MODE =====
+      sheetCampSetup:ov==='campSetup', sheetCampPlay:ov==='campPlay', sheetCampSheet:ov==='campSheet', sheetCsStats:ov==='csStats',
+      openCampaign:()=>this.openCampaignSetup(),
+      hasCampaigns:S.campaigns.length>0,
+      ...(function(self){ const inprog=S.campaigns.find(c=>c.nodeIndex<c.nodes.length-1); return inprog?{
+        hasResume:true, resumeTitle:inprog.title, resumeMeta:inprog.worldName+' · Scene '+(inprog.nodeIndex+1)+' of '+inprog.nodes.length,
+        resumeAvatars:inprog.party.map(p=>({initial:p.initial,color:p.color,tint:self.tint(p.color)})),
+        onResumeLast:()=>self.resumeCampaign(inprog.id)
+      }:{hasResume:false}; })(this),
+      campaignCards:S.campaigns.map(c=>{
+        const total=c.nodes.length, done=Math.min(c.nodeIndex, total-1);
+        return {id:c.id, title:c.title, worldName:c.worldName, difficulty:c.difficulty,
+          avatars:c.party.map(p=>({initial:p.initial,color:p.color,tint:this.tint(p.color)})),
+          progressLabel:'Scene '+(c.nodeIndex+1)+' of '+total, pct:Math.round((done/(total-1))*100)+'%',
+          statusLabel:c.nodeIndex>=total-1?'Complete':'In progress',
+          statusColor:c.nodeIndex>=total-1?'#7ee0a6':'#b79cff',
+          onResume:()=>this.resumeCampaign(c.id)};
+      }),
+      // setup
+      csWorldChips:this.worldsData.map(w=>({name:w.name,glyph:w.glyph,onClick:()=>this.setState({csWorld:w.id,csParty:[]}),bg:S.csWorld===w.id?'#241c3a':'#1d1a26',border:S.csWorld===w.id?'#6b4bd6':'#332e40',color:S.csWorld===w.id?'#b79cff':'#a79fb8'})),
+      csCharList:(this.charsData[S.csWorld]||[]).map(c=>{ const cc=this.campChar(c.id); const top=Object.keys(cc.scores).sort((a,b)=>cc.scores[b]-cc.scores[a]).slice(0,2).map(k=>(this.abilities.find(a=>a.key===k)||{}).name); const ready=!!(c.persona&&c.persona.trim())&&Array.isArray(c.traits)&&c.traits.some(t=>t!==50); return {
+        id:c.id, name:c.name, role:c.role, initial:c.name[0], color:c.color, tint:this.tint(c.color),
+        selected:S.csParty.includes(c.id),
+        border:S.csParty.includes(c.id)?c.color:'#332e40',
+        chkBg:S.csParty.includes(c.id)?'#6b4bd6':'transparent', chkBorder:S.csParty.includes(c.id)?'#8a6ae0':'#4a4560',
+        statLine:'HP '+cc.maxHP+' · AC '+cc.ac, topLine:'Best: '+top.join(' & '),
+        ready, readyLabel:ready?'Ready':'Incomplete', readyColor:ready?'#7ee0a6':'#e0c06b', readyBg:ready?'#16281f':'#2a2418', readyBorder:ready?'#2c4a38':'#4a3f28',
+        customized:!!(S.csStats[c.id]), onStats:(e)=>{ if(e&&e.stopPropagation) e.stopPropagation(); this.openCsStats(c.id); },
+        onToggle:()=>this.csToggleChar(c.id) }; }),
+      csDiffChips:['Easy','Normal','Hard'].map(d=>({label:d,onClick:()=>this.setState({csDifficulty:d}),bg:S.csDifficulty===d?'#241c3a':'#171320',border:S.csDifficulty===d?'#6b4bd6':'#332e40',color:S.csDifficulty===d?'#b79cff':'#a79fb8'})),
+      csPartyCount:S.csParty.length, csCanGen:S.csParty.length>0,
+      csRules:S.csRules, onCsRules:e=>this.setState({csRules:e.target.value}),
+      csBrief:S.csBrief, onCsBrief:e=>this.setState({csBrief:e.target.value}),
+      csGenerating:S.csGenerating, csGenPct:Math.round(S.csGenPct),
+      generateCampaign:()=>this.generateCampaign(),
+      closeCampaign:()=>this.close(),
+      ...this.campSheetVals(S),
+      ...this.csStatsVals(S),
+      ...this.campPlayVals(S, active, muted),
+
+      toast:S.toast
+    };
+  }
+}
+</script>
+</body>
+</html>

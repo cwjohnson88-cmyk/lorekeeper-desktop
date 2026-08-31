@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "lorekeeper-desktop",
+      "runtimeExecutable": ".venv\\Scripts\\python.exe",
+      "runtimeArgs": ["run.py"],
+      "port": 8756
+    },
+    {
+      "name": "lk-test",
+      "runtimeExecutable": ".venv\\Scripts\\python.exe",
+      "runtimeArgs": ["C:\\Users\\cwjoh\\AppData\\Local\\Temp\\claude\\C--Users-cwjoh-Claude\\fa227e8e-9178-438d-b081-90954b15b373\\scratchpad\\test_server.py"],
+      "port": 8857
+    }
+  ]
+}
